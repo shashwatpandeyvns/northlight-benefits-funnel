@@ -1,0 +1,21 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
+    "types": [
+      "node"
+    ]
+  },
+  "include": [
+    "e2e/**/*.ts",
+    "failure/**/*.ts",
+    "integration/**/*.ts",
+    "mocks/**/*.ts",
+    "playwright.config.ts",
+    "playwright.failure.config.ts",
+    "vitest.integration.config.ts"
+  ]
+}

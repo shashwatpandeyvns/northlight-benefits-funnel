@@ -1,0 +1,53 @@
+# Cloudflare Worker: serves the built SPA and the Hono API under /api/*.
+# NOTHING here is deployed yet. IDs below are placeholders; no secrets belong in this file.
+name = "shashwat-funnel"
+preview_urls = false
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+[assets]
+directory = "../frontend/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "benefits-funnel"
+# PLACEHOLDER. Replace with the id printed by `wrangler d1 create benefits-funnel` (M10, needs the Cloudflare account).
+database_id = "79d284ea-f9bb-42fb-a16b-c144398033b1"
+migrations_dir = "../migrations"
+
+[triggers]
+# every 5 min: outbox processor (Meta/webhook retries, Airtable batch sync)
+# daily 03:17 UTC: retention job
+crons = ["*/5 * * * *", "17 3 * * *"]
+
+[vars]
+APP_VERSION = "dev"
+# Meta Pixel + CAPI ship disabled (user decision). Verified against a local mock only.
+META_ENABLED = "false"
+META_PIXEL_ID = "28803906802644940"
+META_API_BASE = "https://graph.facebook.com"
+META_SEND_IP = "false"
+# Airtable Free mirror. Skipped until enabled and AIRTABLE_TOKEN (secret) is set.
+AIRTABLE_ENABLED = "true"
+AIRTABLE_BASE_ID = "appbOpoMlkh7J2itT"
+AIRTABLE_TABLE = "tblTUbtlcmbejsnfp"
+AIRTABLE_API_BASE = "https://api.airtable.com"
+AIRTABLE_MONTHLY_CALL_BUDGET = "900"
+AIRTABLE_MAX_RECORDS = "950"
+LEAD_WEBHOOK_URL = ""
+TURNSTILE_SITE_KEY = ""
+RETENTION_DAYS = "90"
+LOG_RETENTION_DAYS = "30"
+OUTBOX_BATCH_SIZE = "20"
+OUTBOX_MAX_ATTEMPTS = "10"
+# Set to the final public URL after first deploy (needed only when Meta is enabled).
+PUBLIC_ORIGIN = ""
+RATE_LIMIT_MAX = "10"
+RATE_LIMIT_WINDOW_SEC = "3600"
+FUNNEL_EVENTS_ENABLED = "true"
+
+# Secrets (set with `wrangler secret put`, or backend/.dev.vars locally; see .env.example):
+# ADMIN_TOKEN, DEDUPE_PEPPER, AIRTABLE_TOKEN, META_CAPI_TOKEN, LEAD_WEBHOOK_SECRET, TURNSTILE_SECRET

@@ -1,0 +1,193 @@
+@import 'tailwindcss';
+
+/* Design tokens: docs/UI_DESIGN.md section 3. Light surfaces only. */
+@theme {
+  --color-ink: #14202b;
+  --color-ink-2: #45525f;
+  --color-subtle: #5b6773;
+  --color-paper: #f6f3ec;
+  --color-card: #ffffff;
+  --color-line: #e3ddd1;
+  --color-line-strong: #aab3bd;
+  --color-field: #7d8894;
+  --color-brand: #0d5c63;
+  --color-brand-strong: #08474d;
+  --color-brand-soft: #e2f0ef;
+  --color-brand-tint: #f1f7f6;
+  --color-aurora: #2a9d8f;
+  --color-dawn: #f2b544;
+  --color-dawn-soft: #fdf1d8;
+  --color-danger: #b3261e;
+  --color-danger-soft: #fdeceb;
+  --color-success: #1c7a45;
+  --color-success-soft: #e5f3ea;
+  --color-focus: #1d4ed8;
+
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --font-display: 'Iowan Old Style', Charter, 'Sitka Heading', 'Sitka Text', Cambria, Georgia, 'Noto Serif', serif;
+
+  --text-display: clamp(2.125rem, 1.5rem + 2.6vw, 3.5rem);
+  --text-display--line-height: 1.05;
+  --text-title: clamp(1.625rem, 1.3rem + 1.3vw, 2.25rem);
+  --text-title--line-height: 1.15;
+  --text-body: 1.0625rem;
+  --text-body--line-height: 1.55;
+
+  --radius-field: 10px;
+  --radius-control: 14px;
+  --radius-card: 20px;
+  --radius-hero: 28px;
+
+  --shadow-e1: 0 1px 2px rgb(20 32 43 / 0.06), 0 1px 1px rgb(20 32 43 / 0.04);
+  --shadow-e2: 0 2px 4px rgb(20 32 43 / 0.05), 0 10px 24px -8px rgb(20 32 43 / 0.16);
+  --shadow-e3: 0 2px 6px rgb(13 92 99 / 0.08), 0 24px 48px -20px rgb(13 92 99 / 0.35);
+
+  --ease-out-soft: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --animate-step-in: step-in 280ms var(--ease-out-soft) both;
+  --animate-pop: pop 220ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+  --animate-draw: draw 520ms 120ms var(--ease-out-soft) both;
+  --animate-shimmer: shimmer 1.4s linear infinite;
+
+  @keyframes step-in {
+    from {
+      opacity: 0;
+      transform: translateY(10px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+  @keyframes pop {
+    from {
+      transform: scale(0.4);
+      opacity: 0;
+    }
+    to {
+      transform: scale(1);
+      opacity: 1;
+    }
+  }
+  @keyframes draw {
+    from {
+      stroke-dashoffset: 48;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+  @keyframes shimmer {
+    from {
+      background-position: -200% 0;
+    }
+    to {
+      background-position: 200% 0;
+    }
+  }
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    color-scheme: light;
+    background: var(--color-paper);
+  }
+
+  body {
+    margin: 0;
+    background: var(--color-paper);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: var(--text-body);
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: var(--color-dawn-soft);
+    color: var(--color-ink);
+  }
+
+  /* One visible ring for every interactive element. Programmatically focused headings (tabindex=-1) stay clean. */
+  :focus-visible {
+    outline: 3px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+  [tabindex='-1']:focus,
+  [tabindex='-1']:focus-visible {
+    outline: none;
+  }
+}
+
+@layer components {
+  .font-display {
+    font-family: var(--font-display);
+    font-optical-sizing: auto;
+    font-variant-numeric: lining-nums;
+    letter-spacing: -0.012em;
+  }
+
+  /* Amount emphasis: ink text with a dawn marker underline (decorative, text stays high contrast). */
+  .amount-mark {
+    font-weight: 700;
+    color: var(--color-ink);
+    background-image: linear-gradient(transparent 62%, var(--color-dawn-soft) 62%, var(--color-dawn-soft) 92%, transparent 92%);
+    padding-inline: 0.08em;
+  }
+
+  .spinner {
+    width: 1.15rem;
+    height: 1.15rem;
+    border-radius: 9999px;
+    border: 3px solid rgb(255 255 255 / 0.35);
+    border-top-color: #fff;
+    animation: spin 0.8s linear infinite;
+  }
+  .spinner-brand {
+    border-color: rgb(13 92 99 / 0.2);
+    border-top-color: var(--color-brand);
+  }
+
+  .skeleton {
+    background: linear-gradient(90deg, #ece7dc 25%, #f5f1e8 37%, #ece7dc 63%);
+    background-size: 400% 100%;
+    animation: var(--animate-shimmer);
+    border-radius: 10px;
+  }
+
+  .progress-fill {
+    background: linear-gradient(90deg, var(--color-brand) 0%, var(--color-aurora) 100%);
+    transition: width 450ms var(--ease-out-soft);
+  }
+
+  .ring-track {
+    stroke: var(--color-brand-soft);
+  }
+  .ring-fill {
+    transition: stroke-dashoffset 120ms linear;
+  }
+
+  .check-draw {
+    stroke-dasharray: 48;
+    animation: var(--animate-draw);
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,36 @@
+# dependencies and build output
+node_modules/
+dist/
+.vite/
+coverage/
+*.tsbuildinfo
+
+# Cloudflare local state and secrets
+.wrangler/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+
+# test output
+tests/test-results/
+tests/playwright-report/
+playwright-report/
+test-results/
+
+# Reverse-engineering working files: third-party bundle code, raw captures
+# (include an IP address and a third-party API key inside a chunk). Never commit.
+tools/re/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.log
+
+# local secrets (never commit)
+.secrets/
+tests/test-results-failure/

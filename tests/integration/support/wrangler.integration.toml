@@ -1,0 +1,35 @@
+# Test-only config for tests/integration. Local only: no [assets], placeholder D1 id, fake vars. Never deployed.
+name = "benefits-funnel-integration"
+main = "worker-entry.mts"
+compatibility_date = "2026-11-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "benefits-funnel"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "../../../migrations"
+
+[triggers]
+crons = ["*/5 * * * *", "17 3 * * *"]
+
+[vars]
+APP_VERSION = "integration"
+META_ENABLED = "false"
+META_PIXEL_ID = ""
+META_API_BASE = "http://127.0.0.1:9"
+AIRTABLE_ENABLED = "false"
+AIRTABLE_BASE_ID = ""
+AIRTABLE_TABLE = "Leads"
+AIRTABLE_API_BASE = "http://127.0.0.1:9"
+AIRTABLE_MONTHLY_CALL_BUDGET = "900"
+AIRTABLE_MAX_RECORDS = "950"
+LEAD_WEBHOOK_URL = ""
+TURNSTILE_SITE_KEY = ""
+RETENTION_DAYS = "90"
+LOG_RETENTION_DAYS = "30"
+OUTBOX_BATCH_SIZE = "20"
+OUTBOX_MAX_ATTEMPTS = "10"
+PUBLIC_ORIGIN = ""
+RATE_LIMIT_MAX = "100000"
+RATE_LIMIT_WINDOW_SEC = "3600"
+FUNNEL_EVENTS_ENABLED = "true"

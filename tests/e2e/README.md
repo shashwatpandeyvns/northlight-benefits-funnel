@@ -1,0 +1,1 @@
+Playwright specs (WP-D). Main suite: `npm run e2e` from the repo root. Failure injection: `npx playwright test -c playwright.failure.config.ts` from `tests/` (do not run both at once). Real results: `tests/RESULTS.md`.

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="robots" content="noindex" />
+    <meta name="theme-color" content="#f6f3ec" />
+    <meta name="color-scheme" content="light" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <!-- Neutral, identical title on every step (docs/META_TRACKING_PLAN.md section 2). -->
+    <title>Get Started</title>
+  </head>
+  <body>
+    <div id="root">
+      <!-- Static app shell shown until the bundle mounts (React replaces it). Decorative only. -->
+      <div class="flex min-h-screen flex-col" aria-hidden="true">
+        <div class="border-b border-line bg-paper">
+          <div class="mx-auto flex h-16 w-full max-w-[40rem] items-center gap-3 px-4 sm:px-6">
+            <div class="skeleton size-9 rounded-[11px]"></div>
+            <div class="skeleton h-4 w-32"></div>
+          </div>
+        </div>
+        <div class="mx-auto w-full max-w-[40rem] flex-1 space-y-4 px-4 pt-10 sm:px-6">
+          <div class="skeleton h-9 w-4/5"></div>
+          <div class="skeleton h-9 w-3/5"></div>
+          <div class="skeleton mt-8 h-16 w-full rounded-[14px]"></div>
+          <div class="skeleton h-16 w-full rounded-[14px]"></div>
+          <div class="skeleton h-16 w-full rounded-[14px]"></div>
+        </div>
+      </div>
+    </div>
+    <noscript>
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-paper p-6">
+        <div class="max-w-md rounded-[20px] bg-card p-8 text-center shadow-e2 ring-1 ring-line">
+          <p class="font-display text-2xl font-semibold text-ink">Please turn on JavaScript</p>
+          <p class="mt-3 text-ink-2">This page needs JavaScript to run. Please enable it and reload.</p>
+        </div>
+      </div>
+    </noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
