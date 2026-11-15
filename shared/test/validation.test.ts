@@ -147,6 +147,13 @@ describe('normalizeEmail', () => {
 });
 
 describe('normalizeName', () => {
+  it.each(['<script>alert(1)</script>', "Robert'); DROP TABLE leads;--", '=HYPERLINK("x")', '@SUM(1)', '+1 555', 'Demo22', '-Ada'])('rejects unsafe name %s', (input) => {
+    const r = normalizeName(input);
+    expect(r.ok).toBe(false);
+  });
+  it.each(["O'Brien", 'Mary-Ann', 'José', 'Zoë Smith', 'St. John', 'Nguyễn', 'D’Arcy'])('accepts real name %s', (input) => {
+    expect(normalizeName(input).ok).toBe(true);
+  });
   it('trims and collapses whitespace', () => {
     expect(normalizeName('  Mary   Ann ')).toEqual({ ok: true, name: 'Mary Ann' });
   });
