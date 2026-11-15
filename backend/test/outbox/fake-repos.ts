@@ -7,6 +7,7 @@ import type {
   LeadRow,
   MetaLeadView,
   NewExecutionLog,
+  OutboxClaim,
   OutboxRow,
   Repositories,
 } from '../../src/db/types';
@@ -44,6 +45,9 @@ export function createWorld(startMs = Date.UTC(2026, 10, 14, 10, 0, 0)): FakeWor
   const touch = (r: OutboxRow, now: number) => {
     r.updated_at = now;
   };
+  /** Claim fence, as in the real repositories. */
+  const holds = (r: OutboxRow, claim: OutboxClaim) =>
+    r.status === 'processing' && r.attempts === claim.attempts && r.locked_until === claim.locked_until;
 
   const repos: Repositories = {
     leads: {
@@ -117,6 +121,7 @@ export function createWorld(startMs = Date.UTC(2026, 10, 14, 10, 0, 0)): FakeWor
       listLeads: async () => ({ items: [], next_cursor: null }),
       deleteLead: async () => false,
       purgeExpired: async () => ({ leads: 0 }),
+      listExpired: async () => [],
       pruneLogsAndEvents: async () => ({ logs: 0, events: 0 }),
     },
     outbox: {
@@ -141,46 +146,58 @@ export function createWorld(startMs = Date.UTC(2026, 10, 14, 10, 0, 0)): FakeWor
       },
       markDelivered: async (id, r) => {
         const x = row(id);
+        if (!holds(x, r.claim)) return false;
         x.status = 'delivered';
         x.delivered_at = r.now;
         x.last_status_code = r.statusCode;
         x.external_ref = r.externalRef ?? null;
         x.locked_until = null;
         touch(x, r.now);
+        return true;
       },
       markRetry: async (id, r) => {
         const x = row(id);
+        if (!holds(x, r.claim)) return false;
         x.status = 'pending';
         x.next_attempt_at = r.nextAttemptAt;
         x.last_status_code = r.statusCode;
         x.last_error = r.error;
         x.locked_until = null;
         touch(x, r.now);
+        return true;
       },
       markDead: async (id, r) => {
         const x = row(id);
+        if (!holds(x, r.claim)) return false;
         x.status = 'dead';
         x.last_status_code = r.statusCode;
         x.last_error = r.error;
         x.locked_until = null;
         touch(x, r.now);
+        return true;
       },
       markCancelled: async (id, r) => {
         const x = row(id);
+        if (!holds(x, r.claim)) return false;
         x.status = 'cancelled';
         x.last_error = r.reason;
         x.locked_until = null;
         touch(x, r.now);
+        return true;
       },
-      defer: async (ids, r) => {
-        for (const id of ids) {
-          const x = row(id);
+      defer: async (rows, r) => {
+        let applied = 0;
+        for (const claim of rows) {
+          const x = row(claim.id);
+          if (!holds(x, claim)) continue;
+          applied++;
           x.status = 'pending';
           x.next_attempt_at = r.nextAttemptAt;
           x.attempts = Math.max(x.attempts - 1, 0);
           x.locked_until = null;
           touch(x, r.now);
         }
+        return applied;
       },
       replay: async (id, o) => {
         const x = outbox.get(id);
@@ -261,6 +278,7 @@ export function createWorld(startMs = Date.UTC(2026, 10, 14, 10, 0, 0)): FakeWor
           live.consecutive_429 = 0;
           live.records_synced += r.recordsCreated;
         }
+        live.records_synced = Math.max(0, live.records_synced - (r.recordsDeleted ?? 0));
         live.updated_at = r.now;
         return { ...live };
       },

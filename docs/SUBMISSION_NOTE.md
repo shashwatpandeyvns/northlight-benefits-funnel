@@ -1,6 +1,8 @@
 # Submission note (one page)
 
-Draft 2026-11-14. Nothing is deployed, so there is no live link yet; this note must be updated with the real link, repository URL and Loom URL when they exist.
+Updated 2026-11-15. Live: https://shashwat-funnel.funnel-backend.workers.dev (Cloudflare Workers free tier, `docs/DEPLOYMENT.md`). Try a headline variant with `?p=<id>`, for example `/?p=12`. Loom: [LOOM LINK TO BE ADDED]. Repository: [REPOSITORY LINK TO BE ADDED].
+
+Status in one line: deployed; Airtable sync verified live; Meta Pixel and CAPI implemented and tested against a local mock only, NOT verified live (pending token); n8n not used (Worker outbox plus cron instead).
 
 ## What was built
 
@@ -14,7 +16,7 @@ A React funnel rebuilt from a 22-question disability-benefits qualification flow
 
 ## Trade-offs
 
-- n8n was not used. n8n Cloud has no permanent free tier and self-hosting needs an always-on host. A native outbox with cron retries gives the same routing with no extra single point of failure. The webhook contract (`docs/API_SPEC.md` section 5) lets an n8n workflow consume leads later.
+- n8n was not used (assumption: the brief's automation layer is satisfied by the Worker's transactional outbox plus Cron Triggers). n8n Cloud has no permanent free tier and self-hosting needs an always-on host. A native outbox with cron retries gives the same routing with no extra single point of failure. The webhook contract (`docs/API_SPEC.md` section 5) lets an n8n workflow consume leads later.
 - Airtable sync is batched (10 records per call, cron only), quota-aware and pauses instead of failing when a limit is near. Lag of a few minutes is accepted.
 - Qualification answers are sensitive and stay in D1. They are not sent to Airtable, the webhook, Meta or logs. They leave only through the authenticated admin export. `attorney_represented` is the one answer-derived flag mirrored, because flagged leads were requested.
 - Retries are at-least-once; receivers dedupe on event id (Meta), `X-Event-Id` (webhook) or `lead_id` (Airtable upsert).
@@ -29,4 +31,4 @@ Idempotency keys and duplicate-contact handling; honeypot, fill-time and rate li
 
 ## Not verified
 
-No deployment, no live Airtable sync, no live Meta event. Unit and API tests run locally against fakes and mocks. End-to-end runs and any claims beyond the evidence in `TASK_TRACKER.md` are pending.
+No live Meta event (pending a token; mock-only). Airtable 429 and monthly-limit handling were tested against a local mock only. Mobile and in-app browsers were not tested on the live site. Unit, API, integration and Playwright tests run locally against fakes and mocks (`tests/RESULTS.md`).

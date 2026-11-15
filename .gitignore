@@ -34,3 +34,6 @@ Thumbs.db
 # local secrets (never commit)
 .secrets/
 tests/test-results-failure/
+
+# generated local e2e/failure-injection state
+tests/.e2e-state*/

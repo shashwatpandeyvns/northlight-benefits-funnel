@@ -5,7 +5,7 @@
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { CRON_OUTBOX, CRON_RETENTION, startWorker, waitUntil } from './support/harness';
+import { CRON_OUTBOX, CRON_RETENTION, reportFailureLogsOnFail, startWorker, waitUntil } from './support/harness';
 import type { Worker } from './support/harness';
 import { startReceiver } from './support/receiver';
 import type { Receiver } from './support/receiver';
@@ -37,7 +37,8 @@ afterAll(async () => {
   await slack?.stop();
   await at?.mock.stop();
 });
-beforeEach(async () => {
+beforeEach(async (ctx) => {
+  reportFailureLogsOnFail(ctx, () => w);
   hook.reset();
   slack.reset();
   await at.reset();
@@ -76,7 +77,11 @@ describe('webhook', () => {
   it('a failing receiver leaves the row retrying (never lost), then a later run delivers it', async () => {
     hook.setStatus(500);
     const { lead } = await w.submitLead();
-    await waitUntil(() => count('outbox', `lead_id = '${lead!.id}' AND destination = 'webhook' AND attempts >= 1`) === 1);
+    // attempts is incremented at claim time, before the request: wait for the COMPLETED failed attempt (row back to
+    // pending with the 500 recorded), or the reset below could race the inline run's own markRetry.
+    await waitUntil(
+      () => count('outbox', `lead_id = '${lead!.id}' AND destination = 'webhook' AND status = 'pending' AND last_status_code = 500`) === 1,
+    );
     expect(count('outbox', `lead_id = '${lead!.id}' AND destination = 'webhook' AND status = 'delivered'`)).toBe(0);
     hook.setStatus(200);
     w.sql("UPDATE outbox SET next_attempt_at = 0 WHERE lead_id = ? AND destination = 'webhook'", lead!.id);

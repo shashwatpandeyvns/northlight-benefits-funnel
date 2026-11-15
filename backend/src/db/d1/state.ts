@@ -30,6 +30,15 @@ export function createDestinationStateRepository(db: D1Database): DestinationSta
       )
       .bind(period, now, destination, period)
       .run();
+    // A timed pause (rate_limit, or a manual pause with an end) that has elapsed is over. record_cap and open-ended
+    // manual pauses have paused_until NULL and stay until resume.
+    await db
+      .prepare(
+        `UPDATE destination_state SET paused_until = NULL, pause_reason = NULL, updated_at = ?
+         WHERE destination = ? AND paused_until IS NOT NULL AND paused_until <= ?`,
+      )
+      .bind(now, destination, now)
+      .run();
     const row = await db
       .prepare('SELECT * FROM destination_state WHERE destination = ?')
       .bind(destination)
@@ -60,10 +69,16 @@ export function createDestinationStateRepository(db: D1Database): DestinationSta
         .prepare(
           `UPDATE destination_state
              SET consecutive_429 = CASE WHEN ? = 1 THEN consecutive_429 + 1 ELSE 0 END,
-                 records_synced = records_synced + ?, updated_at = ?
+                 records_synced = MAX(0, records_synced + ? - ?), updated_at = ?
            WHERE destination = ? RETURNING *`,
         )
-        .bind(r.got429 ? 1 : 0, Math.max(0, Math.floor(r.recordsCreated)), r.now, destination)
+        .bind(
+          r.got429 ? 1 : 0,
+          Math.max(0, Math.floor(r.recordsCreated)),
+          Math.max(0, Math.floor(r.recordsDeleted ?? 0)),
+          r.now,
+          destination,
+        )
         .first<DestinationStateRow>();
       if (!row) throw new Error('destination_state row missing');
       return row;

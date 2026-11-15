@@ -105,12 +105,38 @@ export function createFakeRepos(s: Store): Repositories {
         s.outbox = s.outbox.filter((o) => o.lead_id !== id);
         return had;
       },
-      purgeExpired: async ({ dryRun, limit }) => {
-        const n = Math.min(s.purgeable, limit);
+      purgeExpired: async ({ now, dryRun, limit, leadIds }) => {
         s.calls.push(`purgeExpired:${dryRun}`);
-        if (!dryRun) s.purgeable -= n;
-        return { leads: n };
+        if (leadIds === undefined) {
+          const n = Math.min(s.purgeable, limit);
+          if (!dryRun) s.purgeable -= n;
+          return { leads: n };
+        }
+        // Seeded-lead mode (used by the Airtable-aware retention tests).
+        const ids = new Set(leadIds);
+        const due = s.leads.filter((l) => ids.has(l.id) && l.purge_after <= now && l.anonymized_at === null).slice(0, limit);
+        if (dryRun) return { leads: due.length };
+        const purged = new Set(due.map((l) => l.id));
+        s.answers = s.answers.filter((a) => !purged.has(a.lead_id));
+        s.consents = s.consents.filter((c) => !purged.has(c.lead_id));
+        s.attribution = s.attribution.filter((a) => !purged.has(a.lead_id));
+        s.outbox = s.outbox.filter((o) => !(o.destination === 'airtable_sync' && purged.has(o.lead_id)));
+        for (const l of due) Object.assign(l, { first_name: null, last_name: null, email: null, phone_e164: null, ip_hash: null, dedupe_key: `purged:${l.id}`, anonymized_at: now, updated_at: now });
+        return { leads: due.length };
       },
+      listExpired: async ({ now, limit, after }) =>
+        s.leads
+          .filter((l) => l.purge_after <= now && l.anonymized_at === null)
+          .filter((l) => !after || l.purge_after > after.purge_after || (l.purge_after === after.purge_after && l.id > after.id))
+          .sort((a, b) => a.purge_after - b.purge_after || (a.id < b.id ? -1 : 1))
+          .slice(0, limit)
+          .map((l) => ({
+            id: l.id,
+            purge_after: l.purge_after,
+            airtable: s.outbox
+              .filter((o) => o.lead_id === l.id && o.destination === 'airtable_sync')
+              .map((o) => ({ id: o.id, status: o.status, external_ref: o.external_ref })),
+          })),
       pruneLogsAndEvents: async ({ dryRun }) => {
         s.calls.push(`prune:${dryRun}`);
         const r = { ...s.prunable };
@@ -120,11 +146,11 @@ export function createFakeRepos(s: Store): Repositories {
     },
     outbox: {
       claimDue: async () => [],
-      markDelivered: async () => undefined,
-      markRetry: async () => undefined,
-      markDead: async () => undefined,
-      markCancelled: async () => undefined,
-      defer: async () => undefined,
+      markDelivered: async () => true,
+      markRetry: async () => true,
+      markDead: async () => true,
+      markCancelled: async () => true,
+      defer: async () => 0,
       replay: async (id, { now, force }) => {
         const row = s.outbox.find((o) => o.id === id);
         if (!row) return 'not_found';
@@ -168,9 +194,9 @@ export function createFakeRepos(s: Store): Repositories {
         r.last_call_at = now;
         return r;
       },
-      recordCallResult: async (d, { now, got429, recordsCreated }) => {
+      recordCallResult: async (d, { now, got429, recordsCreated, recordsDeleted }) => {
         const r = getState(d, now);
-        r.records_synced += recordsCreated;
+        r.records_synced = Math.max(0, r.records_synced + recordsCreated - (recordsDeleted ?? 0));
         r.consecutive_429 = got429 ? r.consecutive_429 + 1 : 0;
         return r;
       },

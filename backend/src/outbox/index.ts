@@ -8,7 +8,7 @@ import {
   sendAirtableBatch,
 } from '../integrations/airtable';
 import { alertConfigured, deadAlertText, pausedAlertText, sendSlackAlert } from '../integrations/alert';
-import { scrub, type SendResult } from '../integrations/common';
+import { REQUEST_TIMEOUT_MS, scrub, type SendResult } from '../integrations/common';
 import { buildMetaLeadEvent, isMetaConfigured, sendMetaEvent } from '../integrations/meta';
 import { buildWebhookBody, sendWebhook, webhookConfigured } from '../integrations/webhook';
 import { computeBackoffMs, nextUtcMonthStart } from './backoff';
@@ -45,6 +45,13 @@ export interface OutboxDeps {
 const LEASE_MS = 120_000;
 const DEFAULT_BATCH = 10;
 const RATE_LIMIT_PAUSE_MS = 60_000;
+/** Budget per Meta/webhook row on top of the HTTP timeout (lead read, signing, outcome write, log write). */
+const ROW_OVERHEAD_MS = 2_000;
+/**
+ * Meta and webhook rows are sent one after another, so one claim never takes more rows than can finish inside the
+ * lease (10 with the defaults). Larger batches are claimed in several chunks, each with a fresh lease.
+ */
+export const CLAIM_CHUNK = Math.max(1, Math.floor(LEASE_MS / (REQUEST_TIMEOUT_MS + ROW_OVERHEAD_MS)));
 
 function intVar(v: string | undefined, fallback: number): number {
   const n = v === undefined ? NaN : Number.parseInt(v, 10);
@@ -152,12 +159,14 @@ async function run(ctx: Ctx): Promise<void> {
   const others = requested.filter((d) => d !== 'airtable_sync');
   const batch = options.limit ?? intVar(ctx.env.OUTBOX_BATCH_SIZE, DEFAULT_BATCH);
 
-  if (others.length > 0) {
-    let rows: OutboxRow[] = [];
+  let remaining = others.length > 0 ? batch : 0;
+  while (remaining > 0) {
+    const want = Math.min(remaining, CLAIM_CHUNK);
+    let rows: OutboxRow[];
     try {
       rows = await ctx.repos.outbox.claimDue({
         now: ctx.now(),
-        limit: batch,
+        limit: want,
         leaseMs: LEASE_MS,
         destinations: others,
         ...(options.leadId ? { leadId: options.leadId } : {}),
@@ -171,9 +180,12 @@ async function run(ctx: Ctx): Promise<void> {
         error_code: 'claim_failed',
         created_at: ctx.now(),
       });
+      break;
     }
     result.claimed += rows.length;
+    remaining -= rows.length;
     for (const row of rows) await processRow(ctx, row);
+    if (rows.length < want) break;
   }
 
   if (wantAirtable) await runAirtable(ctx, batch);
@@ -209,26 +221,29 @@ async function finishRow(ctx: Ctx, row: OutboxRow, sent: SendResult, startedAt: 
     duration_ms: now - startedAt,
     created_at: now,
   };
+  const claim = row;
+  // The claim was lost (lease expired and the row was re-claimed or finished elsewhere): record nothing on the row.
+  const stale = () => safeLog(ctx.repos, { ...base, outcome: 'skipped', http_status: sent.status, error_code: 'stale_claim' });
   try {
     if (sent.kind === 'ok') {
-      await ctx.repos.outbox.markDelivered(row.id, { now, statusCode: sent.status, externalRef: sent.externalRef ?? null });
+      if (!(await ctx.repos.outbox.markDelivered(row.id, { now, statusCode: sent.status, externalRef: sent.externalRef ?? null, claim }))) return stale();
       ctx.result.delivered++;
       await safeLog(ctx.repos, { ...base, outcome: 'success', http_status: sent.status });
     } else if (sent.kind === 'retry' || sent.kind === 'rate_limited') {
       const error = sent.error;
       if (row.attempts >= row.max_attempts) {
-        await ctx.repos.outbox.markDead(row.id, { now, statusCode: sent.status, error });
+        if (!(await ctx.repos.outbox.markDead(row.id, { now, statusCode: sent.status, error, claim }))) return stale();
         ctx.result.dead++;
         noteDead(ctx, row.destination, 1, 'max_attempts');
         await safeLog(ctx.repos, { ...base, outcome: 'dead', http_status: sent.status, error_code: 'max_attempts', message: error });
       } else {
         const next = now + computeBackoffMs(row.attempts, ctx.random);
-        await ctx.repos.outbox.markRetry(row.id, { now, nextAttemptAt: next, statusCode: sent.status, error });
+        if (!(await ctx.repos.outbox.markRetry(row.id, { now, nextAttemptAt: next, statusCode: sent.status, error, claim }))) return stale();
         ctx.result.retried++;
         await safeLog(ctx.repos, { ...base, outcome: 'retry', http_status: sent.status, message: error, meta: { next_attempt_at: next } });
       }
     } else {
-      await ctx.repos.outbox.markDead(row.id, { now, statusCode: sent.status, error: sent.error });
+      if (!(await ctx.repos.outbox.markDead(row.id, { now, statusCode: sent.status, error: sent.error, claim }))) return stale();
       ctx.result.dead++;
       noteDead(ctx, row.destination, 1, sent.status === null ? 'permanent' : `http_${sent.status}`);
       await safeLog(ctx.repos, { ...base, outcome: 'dead', http_status: sent.status, error_code: 'permanent', message: sent.error });
@@ -240,9 +255,10 @@ async function finishRow(ctx: Ctx, row: OutboxRow, sent: SendResult, startedAt: 
 
 async function cancelRow(ctx: Ctx, row: OutboxRow, reason: string): Promise<void> {
   const now = ctx.now();
+  let applied = true;
   try {
-    await ctx.repos.outbox.markCancelled(row.id, { now, reason });
-    ctx.result.cancelled++;
+    applied = await ctx.repos.outbox.markCancelled(row.id, { now, reason, claim: row });
+    if (applied) ctx.result.cancelled++;
   } catch {
     // Row stays 'processing' until the lease expires and is retried.
   }
@@ -256,7 +272,7 @@ async function cancelRow(ctx: Ctx, row: OutboxRow, reason: string): Promise<void
     action: row.event_type,
     attempt: row.attempts,
     outcome: 'skipped',
-    error_code: reason,
+    error_code: applied ? reason : 'stale_claim',
     created_at: now,
   });
 }
@@ -394,7 +410,11 @@ async function runAirtable(ctx: Ctx, batchLimit: number): Promise<void> {
   if (sent.kind === 'ok') {
     await repos.destinationState.recordCallResult(dest, { now: done, got429: false, recordsCreated: sent.createdCount });
     for (const row of live) {
-      await repos.outbox.markDelivered(row.id, { now: done, statusCode: sent.status, externalRef: sent.refs.get(row.lead_id) ?? null });
+      const ok = await repos.outbox.markDelivered(row.id, { now: done, statusCode: sent.status, externalRef: sent.refs.get(row.lead_id) ?? null, claim: row });
+      if (!ok) {
+        await safeLog(repos, { ...rowLog(row), outcome: 'skipped', http_status: sent.status, error_code: 'stale_claim' });
+        continue;
+      }
       result.delivered++;
       await safeLog(repos, { ...rowLog(row), outcome: 'success', http_status: sent.status });
     }
@@ -406,10 +426,10 @@ async function runAirtable(ctx: Ctx, batchLimit: number): Promise<void> {
     const monthly = sent.monthly || after.consecutive_429 >= 3;
     const until = monthly ? nextUtcMonthStart(done) : done + RATE_LIMIT_PAUSE_MS;
     await repos.destinationState.pause(dest, { now: done, until, reason: monthly ? 'monthly_quota' : 'rate_limit' });
-    await repos.outbox.defer(live.map((r) => r.id), { now: done, nextAttemptAt: until });
+    const deferred = await repos.outbox.defer(live, { now: done, nextAttemptAt: until });
     // Only the long pause is worth a human's attention; a 60 s rate-limit pause clears itself.
     if (monthly) ctx.alerts.push(pausedAlertText(dest, 'monthly_quota'));
-    result.deferred += live.length;
+    result.deferred += deferred;
     for (const row of live) {
       await safeLog(repos, { ...rowLog(row), outcome: 'paused', http_status: 429, error_code: monthly ? 'monthly_quota' : 'rate_limit' });
     }
@@ -419,11 +439,12 @@ async function runAirtable(ctx: Ctx, batchLimit: number): Promise<void> {
   await repos.destinationState.recordCallResult(dest, { now: done, got429: false, recordsCreated: 0 });
   if (sent.kind === 'dead') {
     // 401/403/404/422 and other 4xx: misconfiguration. One error log for the whole batch.
+    let killed = 0;
     for (const row of live) {
-      await repos.outbox.markDead(row.id, { now: done, statusCode: sent.status, error: sent.error });
-      result.dead++;
+      if (await repos.outbox.markDead(row.id, { now: done, statusCode: sent.status, error: sent.error, claim: row })) killed++;
     }
-    noteDead(ctx, dest, live.length, `http_${sent.status ?? 0}`);
+    result.dead += killed;
+    noteDead(ctx, dest, killed, `http_${sent.status ?? 0}`);
     await safeLog(repos, {
       ...runLog,
       kind: 'delivery',

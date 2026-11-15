@@ -45,6 +45,7 @@ export async function timedFetch(
   }
 }
 
+/** Reads a response body for classification only (Airtable's 429 kind). Callers must not store the text. */
 export async function readBodyText(res: Response, max = 500): Promise<string> {
   try {
     return scrub(await res.text(), max);
@@ -57,11 +58,14 @@ export function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
 }
 
-/** Generic classification used by the webhook and Meta senders. */
+/**
+ * Generic classification used by the webhook and Meta senders. Only the HTTP status is kept: the receiver's body is
+ * never read or stored (it may echo lead data), like the Airtable sender. outbox.last_error and execution_logs
+ * therefore hold a short fixed string such as "HTTP 400".
+ */
 export async function classifyResponse(res: Response): Promise<SendResult> {
   if (res.status >= 200 && res.status < 300) return { kind: 'ok', status: res.status };
-  const body = await readBodyText(res);
-  const error = `HTTP ${res.status}${body ? ` ${body}` : ''}`;
+  const error = `HTTP ${res.status}`;
   if (isRetryableStatus(res.status)) return { kind: 'retry', status: res.status, error };
   return { kind: 'dead', status: res.status, error };
 }

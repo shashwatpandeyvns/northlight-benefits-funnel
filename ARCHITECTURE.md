@@ -2,7 +2,7 @@
 
 Updated 2026-11-14 for the user decisions (DECISIONS D-021 to D-030): Airtable Free mirror added, Meta built disabled, repository layout `shared/`, `frontend/`, `backend/`, `tests/`. Free-tier limits are in docs/COST_VERIFICATION.md; remaining "TO VERIFY" notes below point there.
 
-Build state: only the skeleton exists (health route, stubs, frozen contracts). Nothing is deployed. Sections 3 to 4a describe the target behavior that work packages WP-B and WP-C implement.
+Build state (2026-11-15): implemented and deployed on the Cloudflare Workers free tier at https://shashwat-funnel.funnel-backend.workers.dev (`docs/DEPLOYMENT.md`). Airtable sync is verified live; Meta is implemented, mock-verified only and not verified live (pending token). Sections 3 to 4a describe the implemented behavior.
 
 ## 1. Options compared
 

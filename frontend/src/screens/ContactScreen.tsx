@@ -10,8 +10,8 @@ import {
 import { track } from '../lib/events';
 import { trackLead } from '../lib/meta';
 import { goBack, navigate } from '../lib/router';
-import { buildLeadBody, submitLead } from '../lib/submit';
-import type { SubmitResult } from '../lib/submit';
+import { buildLeadBody, submitFailureMessage, submitLead } from '../lib/submit';
+import type { SubmitFailureMessage, SubmitResult } from '../lib/submit';
 import { completeSubmission, getState, patch, rotateIdempotencyKey, useAppState } from '../lib/store';
 import { Icon } from '../components/icons';
 import { AppLink, BackButton, Shell, TextField, TrustLine, headingClass, primaryButton, useHeadingFocus } from '../components/ui';
@@ -45,7 +45,8 @@ export function ContactScreen() {
   const [hp, setHp] = useState('');
   const [errors, setErrors] = useState<Errors>(NO_ERRORS);
   const [pending, setPending] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<SubmitFailureMessage | null>(null);
+  const failed = failure !== null;
   const inflight = useRef(false);
   const headingRef = useHeadingFocus<HTMLHeadingElement>();
   const refs = {
@@ -130,7 +131,7 @@ export function ContactScreen() {
       }
     }
     setPending(false);
-    setFailed(true);
+    setFailure(submitFailureMessage(result));
     inflight.current = false;
   };
 
@@ -143,7 +144,7 @@ export function ContactScreen() {
       phone: check('phone', phone),
     };
     setErrors(next);
-    setFailed(false);
+    setFailure(null);
     if (next.first || next.last || next.phone) {
       focusFirstInvalid(next);
       return;
@@ -245,12 +246,18 @@ export function ContactScreen() {
             </label>
           </div>
 
-          {failed && (
-            <div ref={errorPanel} role="alert" data-testid="submit-error" className="flex gap-3 rounded-control bg-danger-soft p-4 ring-1 ring-danger/30">
-              <Icon name="wifiOff" className="mt-0.5 size-5 shrink-0 text-danger" />
+          {failure && (
+            <div
+              ref={errorPanel}
+              role="alert"
+              data-testid="submit-error"
+              data-kind={failure.kind}
+              className="flex gap-3 rounded-control bg-danger-soft p-4 ring-1 ring-danger/30"
+            >
+              <Icon name={failure.kind === 'rate_limited' ? 'clock' : 'wifiOff'} className="mt-0.5 size-5 shrink-0 text-danger" />
               <div className="text-base text-ink">
-                <p className="font-semibold text-danger">We could not send your information.</p>
-                <p className="mt-1">Check your connection and try again. Your answers are still here.</p>
+                <p className="font-semibold text-danger">{failure.title}</p>
+                <p className="mt-1">{failure.detail}</p>
                 <button
                   type="button"
                   data-testid="submit-retry"

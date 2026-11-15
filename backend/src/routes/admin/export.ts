@@ -12,6 +12,8 @@ export interface ExportOptions {
   to?: number;
   includeAnswers: boolean;
   includeConsents: boolean;
+  /** UTM parameters, click ids, landing URL and referrer from the `attribution` table. */
+  includeAttribution?: boolean;
 }
 
 export type ExportRecord = Record<string, Cell>;
@@ -32,10 +34,24 @@ const BASE_COLUMNS = [
 
 const CONSENT_COLUMNS = ['consent_type', 'consent_text_version', 'consent_granted', 'consent_granted_at'] as const;
 
-export function exportColumns(opts: Pick<ExportOptions, 'includeAnswers' | 'includeConsents'>): string[] {
+/** Attribution columns (opt-in). Visitor-controlled text: the CSV writer neutralizes formula prefixes like any other cell. */
+export const ATTRIBUTION_COLUMNS = [
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_content',
+  'utm_term',
+  'fbclid',
+  'gclid',
+  'landing_url',
+  'referrer',
+] as const;
+
+export function exportColumns(opts: Pick<ExportOptions, 'includeAnswers' | 'includeConsents' | 'includeAttribution'>): string[] {
   const cols: string[] = [...BASE_COLUMNS];
   if (opts.includeAnswers) cols.push(START_QUESTION_KEY, ...QUESTIONS.map((q) => q.dataKey));
   if (opts.includeConsents) cols.push(...CONSENT_COLUMNS);
+  if (opts.includeAttribution) cols.push(...ATTRIBUTION_COLUMNS);
   return cols;
 }
 
@@ -74,6 +90,10 @@ function buildRecord(lead: LeadRow, detail: LeadDetail | null, opts: ExportOptio
     rec.consent_granted = consents.map((c) => (c.granted ? '1' : '0')).join(';');
     rec.consent_granted_at = consents.map((c) => iso(c.granted_at)).join(';');
   }
+  if (opts.includeAttribution) {
+    const a = detail?.attribution ?? null;
+    for (const col of ATTRIBUTION_COLUMNS) rec[col] = a ? a[col] : null;
+  }
   return rec;
 }
 
@@ -92,7 +112,7 @@ export async function collectExport(
         truncated = true;
         break;
       }
-      const detail = opts.includeAnswers || opts.includeConsents ? await repos.leadReads.getLeadDetail(lead.id) : null;
+      const detail = opts.includeAnswers || opts.includeConsents || opts.includeAttribution ? await repos.leadReads.getLeadDetail(lead.id) : null;
       records.push(buildRecord(lead, detail, opts));
     }
     if (truncated || page.next_cursor === null) break;

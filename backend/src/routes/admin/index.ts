@@ -8,6 +8,7 @@ import { createRepositories } from '../../db';
 import type { DestinationStateRow, LeadRow, OutboxListFilter, Repositories } from '../../db/types';
 import type { Env } from '../../env';
 import { alertConfigured } from '../../integrations/alert';
+import { deleteAirtableRecord } from '../../integrations/airtable';
 import { runRetention } from '../../jobs/retention';
 import { intVar } from '../../lib/settings';
 import { processOutbox } from '../../outbox';
@@ -25,7 +26,9 @@ export interface AdminDeps {
 type Ctx = Context<AppEnv>;
 
 const DAY_MS = 86_400_000;
-const AIRTABLE_DELETE_TIMEOUT_MS = 10_000;
+const UNAUTHORIZED_LOG_INTERVAL_MS = 60_000;
+/** Destinations an operator may pause and resume. Meta and the webhook are switched by their config vars. */
+const PAUSABLE: readonly OutboxDestination[] = ['airtable_sync'];
 
 function fail(c: Ctx, code: ErrorCode, message: string, fields?: Record<string, string>): Response {
   const body: ApiErrorResponse = {
@@ -74,6 +77,14 @@ function parseIso(raw: string | undefined): number | null | undefined {
 
 function isDestination(v: unknown): v is OutboxDestination {
   return typeof v === 'string' && (OUTBOX_DESTINATIONS as readonly string[]).includes(v);
+}
+
+/** The processor honours a pause for airtable_sync only, so pausing anything else would be a silent no-op. */
+function notPausable(c: Ctx, dest: OutboxDestination): Response {
+  const switchVar = dest === 'meta_capi' ? 'META_ENABLED' : 'LEAD_WEBHOOK_URL';
+  return fail(c, 'VALIDATION_FAILED', `Only airtable_sync can be paused or resumed; ${dest} is switched with ${switchVar}`, {
+    destination: 'must be airtable_sync',
+  });
 }
 
 function isStatus(v: unknown): v is OutboxStatus {
@@ -134,7 +145,11 @@ export function createAdminRoutes(deps: AdminDeps = {}): Hono<AppEnv> {
   const doFetch: typeof fetch = deps.fetch ?? ((input, init) => fetch(input, init));
   const repos = (c: Ctx): Repositories => deps.repos ?? createRepositories(c.env.DB);
 
-  // Auth, no-store, and one PII-free log row per call.
+  // At most one D1 log row per UNAUTHORIZED_LOG_INTERVAL_MS for rejected calls on this isolate, so an
+  // unauthenticated flood cannot turn into unbounded D1 writes. Every rejection still goes to console.
+  let lastDeniedLogAt = -Infinity;
+
+  // Auth, no-store, and one PII-free log row per authenticated call.
   app.use('*', async (c, next) => {
     c.header('Cache-Control', 'no-store');
     const started = nowFn();
@@ -148,11 +163,19 @@ export function createAdminRoutes(deps: AdminDeps = {}): Hono<AppEnv> {
       denied = fail(c, 'UNAUTHORIZED', 'Missing or invalid admin token');
     }
     const status = denied ? denied.status : c.res.status;
+    const action = actionName(c.req.method, new URL(c.req.url).pathname);
+    if (denied) {
+      // Route label and status only: never the header or any token material.
+      console.warn(JSON.stringify({ event: 'admin_unauthorized', action, status }));
+      const at = nowFn();
+      if (at - lastDeniedLogAt < UNAUTHORIZED_LOG_INTERVAL_MS) return denied;
+      lastDeniedLogAt = at;
+    }
     try {
       await repos(c).logs.append({
         kind: 'admin',
         trigger_source: 'manual',
-        action: actionName(c.req.method, new URL(c.req.url).pathname),
+        action,
         outcome: status < 400 ? 'success' : 'error',
         http_status: status,
         duration_ms: nowFn() - started,
@@ -204,7 +227,7 @@ export function createAdminRoutes(deps: AdminDeps = {}): Hono<AppEnv> {
     if (format !== 'csv' && format !== 'json') fields.format = 'must be csv or json';
     if (from === null) fields.from = 'invalid date';
     if (to === null) fields.to = 'invalid date';
-    for (const key of ['include_answers', 'include_consents'] as const) {
+    for (const key of ['include_answers', 'include_consents', 'include_attribution'] as const) {
       const v = q[key];
       if (v !== undefined && v !== '0' && v !== '1') fields[key] = 'must be 0 or 1';
     }
@@ -214,6 +237,7 @@ export function createAdminRoutes(deps: AdminDeps = {}): Hono<AppEnv> {
       to: to ?? undefined,
       includeAnswers: q.include_answers === '1',
       includeConsents: q.include_consents === '1',
+      includeAttribution: q.include_attribution === '1',
     };
     const { records, truncated } = await collectExport(repos(c), opts);
     if (truncated) c.header('X-Export-Truncated', 'true');
@@ -248,14 +272,38 @@ export function createAdminRoutes(deps: AdminDeps = {}): Hono<AppEnv> {
     const detail = await r.leadReads.getLeadDetail(id);
     if (!detail) return fail(c, 'NOT_FOUND', 'Lead not found');
 
-    const delivered = detail.outbox.find((o) => o.destination === 'airtable_sync' && o.status === 'delivered');
-    if (delivered) {
-      const failure = await deleteAirtableRecord(c.env, delivered.external_ref, r, doFetch, nowFn);
-      if (failure) return fail(c, 'UPSTREAM_FAILED', failure);
+    const syncRows = detail.outbox.filter((o) => o.destination === 'airtable_sync');
+    // A sync in flight may be creating the record right now; its record id is not known until it finishes.
+    if (syncRows.some((o) => o.status === 'processing')) {
+      return fail(c, 'INVALID_STATE', 'Airtable sync for this lead is in progress; retry the erasure in a few minutes');
+    }
+    // Any status counts: a delivered row that was later replayed (pending) or failed again (dead) keeps its record id.
+    const withRef = syncRows.find((o) => o.external_ref);
+    let airtable: 'deleted' | 'already_deleted' | 'not_synced' | 'record_id_unknown' | 'unknown';
+    let airtableNote: string | undefined;
+    if (withRef?.external_ref) {
+      const res = await eraseAirtableRecord(c.env, withRef.external_ref, r, doFetch, nowFn);
+      if (!res.ok) return fail(c, 'UPSTREAM_FAILED', res.message);
+      airtable = res.alreadyGone ? 'already_deleted' : 'deleted';
+    } else if (syncRows.some((o) => o.status === 'delivered')) {
+      airtable = 'record_id_unknown';
+      airtableNote = 'The lead was mirrored but Airtable returned no record id; delete the Airtable record with this lead_id by hand';
+    } else if (syncRows.length > 0) {
+      airtable = 'not_synced';
+    } else {
+      // No sync row at all: Airtable was not enabled when the lead arrived, or (before airtable_sync rows were kept
+      // for the life of the lead) the row was pruned by log retention. The record id cannot be recovered here.
+      const window = intVar(c.env.LOG_RETENTION_DAYS, 30) * DAY_MS;
+      if (nowFn() - detail.lead.created_at > window) {
+        airtable = 'unknown';
+        airtableNote = 'No Airtable sync row is left for this lead; if it was mirrored, delete the Airtable record with this lead_id by hand';
+      } else {
+        airtable = 'not_synced';
+      }
     }
     const deleted = await r.leadReads.deleteLead(id);
     if (!deleted) return fail(c, 'NOT_FOUND', 'Lead not found');
-    return c.json({ ok: true, deleted: true });
+    return c.json({ ok: true, deleted: true, airtable, ...(airtableNote ? { airtable_note: airtableNote } : {}) });
   });
 
   // ---- outbox ------------------------------------------------------------------------------
@@ -344,7 +392,7 @@ export function createAdminRoutes(deps: AdminDeps = {}): Hono<AppEnv> {
     }
     // Safe default: a missing flag is a dry run.
     const run = deps.runRetention ?? runRetention;
-    const result = await run(c.env, { dryRun: body.dry_run !== false, trigger: 'manual' }, { repos: repos(c), now: nowFn });
+    const result = await run(c.env, { dryRun: body.dry_run !== false, trigger: 'manual' }, { repos: repos(c), now: nowFn, fetch: doFetch });
     return c.json({ ok: true, ...result });
   });
 
@@ -361,6 +409,7 @@ export function createAdminRoutes(deps: AdminDeps = {}): Hono<AppEnv> {
   app.post('/destinations/:destination/pause', async (c) => {
     const dest = c.req.param('destination');
     if (!isDestination(dest)) return fail(c, 'NOT_FOUND', 'Unknown destination');
+    if (!PAUSABLE.includes(dest)) return notPausable(c, dest);
     const body = await readJsonBody(c);
     if (!body) return fail(c, 'INVALID_JSON', 'Body must be a JSON object');
     let until: number | null = null;
@@ -377,6 +426,7 @@ export function createAdminRoutes(deps: AdminDeps = {}): Hono<AppEnv> {
   app.post('/destinations/:destination/resume', async (c) => {
     const dest = c.req.param('destination');
     if (!isDestination(dest)) return fail(c, 'NOT_FOUND', 'Unknown destination');
+    if (!PAUSABLE.includes(dest)) return notPausable(c, dest);
     const body = await readJsonBody(c);
     if (!body) return fail(c, 'INVALID_JSON', 'Body must be a JSON object');
     // Optional: after freeing space in Airtable, tell the Worker how many records the base now holds.
@@ -403,8 +453,8 @@ export function createAdminRoutes(deps: AdminDeps = {}): Hono<AppEnv> {
     const byStatus: Record<string, number> = {};
     for (const row of counts) byStatus[row.status] = (byStatus[row.status] ?? 0) + row.n;
     const oldest = await r.outbox.oldestPendingAt();
-    const destinations = [];
-    for (const d of OUTBOX_DESTINATIONS) destinations.push(destinationView(await r.destinationState.get(d, now)));
+    const states = [];
+    for (const d of OUTBOX_DESTINATIONS) states.push(await r.destinationState.get(d, now));
     const airtable = await r.destinationState.get('airtable_sync', now);
     const lastCron = (await r.logs.listRecent({ kind: 'cron_run', trigger_source: 'cron', limit: 1 }))[0];
     const lastRetention = (await r.logs.listRecent({ kind: 'retention', limit: 1 }))[0];
@@ -417,12 +467,16 @@ export function createAdminRoutes(deps: AdminDeps = {}): Hono<AppEnv> {
         dead: byStatus.dead ?? 0,
         oldest_pending_age_ms: oldest === null ? null : Math.max(0, now - oldest),
       },
-      destinations: destinations.map((d) => ({
-        destination: d.destination,
-        paused: d.paused_until !== null || d.pause_reason !== null,
-        paused_until: d.paused_until,
-        pause_reason: d.pause_reason,
-      })),
+      destinations: states.map((s) => {
+        // Same rule the processor uses: a timed pause that has elapsed is no longer a pause.
+        const paused = s.pause_reason !== null && (s.paused_until === null || s.paused_until > now);
+        return {
+          destination: s.destination,
+          paused,
+          paused_until: paused ? iso(s.paused_until) : null,
+          pause_reason: paused ? s.pause_reason : null,
+        };
+      }),
       airtable: {
         period: airtable.period,
         calls_used: airtable.calls_used,
@@ -504,42 +558,21 @@ export function createAdminRoutes(deps: AdminDeps = {}): Hono<AppEnv> {
 }
 
 /**
- * One Airtable DELETE for the record mirrored from this lead. Returns an error message on any
- * failure (caller answers 502 and deletes nothing), or null on success. The call is counted in
- * destination_state before it is made, like the sync does.
- * UNVERIFIED against live Airtable: a 404 is treated as failure because a wrong base or table
- * looks identical to an already-deleted record.
+ * Erasure's Airtable step (shared helper in integrations/airtable.ts). 2xx and 404 (record already gone) are
+ * success; anything else is a failure message (caller answers 502 and deletes nothing).
  */
-async function deleteAirtableRecord(
+async function eraseAirtableRecord(
   env: Env,
-  recordId: string | null,
+  recordId: string,
   repos: Repositories,
   doFetch: typeof fetch,
   now: () => number,
-): Promise<string | null> {
-  const base = env.AIRTABLE_BASE_ID;
-  const table = env.AIRTABLE_TABLE;
-  const token = env.AIRTABLE_TOKEN;
-  const apiBase = (env.AIRTABLE_API_BASE || 'https://api.airtable.com').replace(/\/+$/, '');
-  if (!recordId || !base || !table || !token) return 'Airtable record exists but Airtable is not configured for deletion';
-  await repos.destinationState.recordCallStarted('airtable_sync', now());
-  let status: number;
-  try {
-    const res = await doFetch(
-      `${apiBase}/v0/${encodeURIComponent(base)}/${encodeURIComponent(table)}/${encodeURIComponent(recordId)}`,
-      {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(AIRTABLE_DELETE_TIMEOUT_MS),
-      },
-    );
-    status = res.status;
-  } catch {
-    await repos.destinationState.recordCallResult('airtable_sync', { now: now(), got429: false, recordsCreated: 0 });
-    return 'Airtable delete request failed (network or timeout)';
-  }
-  await repos.destinationState.recordCallResult('airtable_sync', { now: now(), got429: status === 429, recordsCreated: 0 });
-  return status >= 200 && status < 300 ? null : `Airtable delete returned HTTP ${status}`;
+): Promise<{ ok: true; alreadyGone: boolean } | { ok: false; message: string }> {
+  const r = await deleteAirtableRecord(env, recordId, repos.destinationState, doFetch, now);
+  if (r.kind === 'deleted') return { ok: true, alreadyGone: false };
+  if (r.kind === 'already_gone') return { ok: true, alreadyGone: true };
+  if (r.kind === 'not_configured') return { ok: false, message: 'Airtable record exists but Airtable is not configured for deletion' };
+  return { ok: false, message: r.error };
 }
 
 /** Mounted at /api/admin by app.ts. Production defaults: D1 repositories, global fetch, Date.now. */

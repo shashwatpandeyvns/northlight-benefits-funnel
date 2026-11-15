@@ -17,7 +17,47 @@ export type SubmitResult =
   | { readonly kind: 'ok'; readonly eventId: string }
   | { readonly kind: 'invalid'; readonly fields: Record<string, string>; readonly code: string }
   | { readonly kind: 'conflict' }
-  | { readonly kind: 'failed'; readonly status: number; readonly code?: string };
+  | { readonly kind: 'failed'; readonly status: number; readonly code?: string; readonly retryAfterSeconds?: number };
+
+/** Retry-After as seconds (delta-seconds or HTTP-date); null when absent or unusable. */
+export function parseRetryAfter(value: string | null | undefined, now: number = Date.now()): number | null {
+  if (value === null || value === undefined) return null;
+  const v = value.trim();
+  if (v === '') return null;
+  if (/^\d+$/.test(v)) return Number.parseInt(v, 10);
+  const at = Date.parse(v);
+  if (Number.isNaN(at)) return null;
+  return Math.max(0, Math.ceil((at - now) / 1000));
+}
+
+export interface SubmitFailureMessage {
+  readonly kind: 'rate_limited' | 'network';
+  readonly title: string;
+  readonly detail: string;
+}
+
+function waitPhrase(seconds: number): string {
+  if (seconds < 60) return seconds <= 1 ? 'a moment' : `about ${seconds} seconds`;
+  const minutes = Math.ceil(seconds / 60);
+  return minutes === 1 ? 'about a minute' : `about ${minutes} minutes`;
+}
+
+/** Text for the submit failure panel. A 429 gets its own wording; everything else keeps the connection message. */
+export function submitFailureMessage(result: SubmitResult | null): SubmitFailureMessage {
+  if (result?.kind === 'failed' && result.status === 429) {
+    const wait = result.retryAfterSeconds !== undefined ? waitPhrase(result.retryAfterSeconds) : 'a few minutes';
+    return {
+      kind: 'rate_limited',
+      title: 'Too many attempts right now.',
+      detail: `Please wait ${wait} and try again. Your answers are still here.`,
+    };
+  }
+  return {
+    kind: 'network',
+    title: 'We could not send your information.',
+    detail: 'Check your connection and try again. Your answers are still here.',
+  };
+}
 
 /** Body of POST /api/leads (leadSubmissionSchema). Contact values are the normalized ones. */
 export function buildLeadBody(s: AppState): LeadSubmission {
@@ -85,7 +125,13 @@ export async function submitLead(body: LeadSubmission, key: string, hp = ''): Pr
     const code = err?.error?.code;
     if (res.status === 422) return { kind: 'invalid', fields: err?.error?.fields ?? {}, code: code ?? 'VALIDATION_FAILED' };
     if (res.status === 409 && code === 'IDEMPOTENCY_CONFLICT') return { kind: 'conflict' };
-    last = { kind: 'failed', status: res.status, ...(code ? { code } : {}) };
+    const retryAfter = res.status === 429 ? parseRetryAfter(res.headers.get('Retry-After')) : null;
+    last = {
+      kind: 'failed',
+      status: res.status,
+      ...(code ? { code } : {}),
+      ...(retryAfter !== null ? { retryAfterSeconds: retryAfter } : {}),
+    };
     if (res.status === 429 || res.status >= 500) continue;
     return last;
   }

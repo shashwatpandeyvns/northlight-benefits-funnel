@@ -91,6 +91,27 @@ describe('admin auth', () => {
     await call('/stats', {}, {});
     expect(store.logs[0]).toMatchObject({ kind: 'admin', outcome: 'error', http_status: 401, error_code: 'UNAUTHORIZED' });
   });
+
+  it('writes at most one D1 row per minute for unauthorized calls, and warns without token material', async () => {
+    let now = T0;
+    const store = emptyStore();
+    const app = new Hono<AppEnv>().route('/api/admin', createAdminRoutes({ repos: createFakeRepos(store), now: () => now }));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const hit = () => app.request('/api/admin/stats', { headers: { Authorization: 'Bearer wrong-token-value' } }, { ADMIN_TOKEN: TOKEN } as Env);
+      for (let i = 0; i < 50; i++) expect((await hit()).status).toBe(401);
+      expect(store.logs).toHaveLength(1);
+      now += 60_000;
+      await hit();
+      expect(store.logs).toHaveLength(2);
+      expect(warn).toHaveBeenCalledTimes(51);
+      const out = JSON.stringify(warn.mock.calls);
+      expect(out).not.toContain('wrong-token-value');
+      expect(out).not.toContain(TOKEN);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 describe('leads list and detail', () => {
@@ -208,6 +229,43 @@ describe('export', () => {
     expect((await call('/leads/export?include_answers=yes')).status).toBe(422);
   });
 
+  it('include_attribution=1 adds the attribution columns (csv neutralized, json raw); off by default', async () => {
+    const { call, store } = setup();
+    seedLead(store, 1);
+    seedLead(store, 2);
+    Object.assign(store.attribution.find((a) => a.lead_id === 'lead-1')!, {
+      utm_content: '=cmd|"/c calc"!A1',
+      utm_term: 'term1',
+      fbclid: 'fb123',
+      gclid: 'g456',
+      landing_url: 'https://example.com/?p=12',
+      referrer: '@evil',
+    });
+    store.attribution = store.attribution.filter((a) => a.lead_id !== 'lead-2'); // no attribution row: empty cells
+    const cols = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term', 'fbclid', 'gclid', 'landing_url', 'referrer'];
+
+    const plain = parseCsv(await (await call('/leads/export')).text())[0]!;
+    for (const c of cols) expect(plain).not.toContain(c);
+    expect((await call('/leads/export?include_attribution=2')).status).toBe(422);
+
+    const [header, ...data] = parseCsv(await (await call('/leads/export?include_attribution=1')).text()) as [string[], ...string[][]];
+    expect(header.slice(-cols.length)).toEqual(cols);
+    const row = (id: string) => data.find((r) => r[0] === id)!;
+    const get = (id: string, col: string) => row(id)[header.indexOf(col)];
+    expect(get('lead-1', 'utm_source')).toBe('facebook');
+    expect(get('lead-1', 'utm_campaign')).toBe('c1');
+    expect(get('lead-1', 'utm_content')).toBe('\'=cmd|"/c calc"!A1');
+    expect(get('lead-1', 'referrer')).toBe("'@evil");
+    expect(get('lead-1', 'fbclid')).toBe('fb123');
+    expect(get('lead-1', 'gclid')).toBe('g456');
+    expect(get('lead-1', 'landing_url')).toBe('https://example.com/?p=12');
+    for (const c of cols) expect(get('lead-2', c)).toBe('');
+
+    const json = (await (await call('/leads/export?format=json&include_attribution=1')).json()) as { items: Array<Record<string, unknown>> };
+    expect(json.items.find((i) => i.lead_id === 'lead-1')).toMatchObject({ utm_content: '=cmd|"/c calc"!A1', referrer: '@evil', utm_term: 'term1' });
+    expect(json.items.find((i) => i.lead_id === 'lead-2')).toMatchObject({ utm_source: null, gclid: null });
+  });
+
   it('export of more than one page returns every lead', async () => {
     const { call, store } = setup();
     for (let i = 1; i <= 205; i++) seedLead(store, i);
@@ -283,7 +341,7 @@ describe('erasure', () => {
     seedDelivered(store, 1);
     const res = await call('/leads/lead-1', { method: 'DELETE' });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, deleted: true });
+    expect(await res.json()).toEqual({ ok: true, deleted: true, airtable: 'deleted' });
     expect(rowCount(store)).toBe(0);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
@@ -294,7 +352,33 @@ describe('erasure', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it.each([500, 429, 404, 401])('Airtable HTTP %i gives 502 UPSTREAM_FAILED and deletes nothing', async (status) => {
+  it('erasure decrements records_synced after a successful Airtable delete (never below 0)', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+    const { call, store } = setup(AT_ENV, { fetch: fetchMock as unknown as typeof fetch });
+    store.state.set('airtable_sync', { destination: 'airtable_sync', period: '2026-11', calls_used: 0, records_synced: 1, consecutive_429: 0, paused_until: null, pause_reason: null, last_call_at: null, updated_at: T0 });
+    seedDelivered(store, 1);
+    seedDelivered(store, 2);
+    store.outbox.find((o) => o.lead_id === 'lead-2' && o.destination === 'airtable_sync')!.external_ref = 'recTEST0002';
+    expect((await call('/leads/lead-1', { method: 'DELETE' })).status).toBe(200);
+    expect(store.state.get('airtable_sync')?.records_synced).toBe(0);
+    expect((await call('/leads/lead-2', { method: 'DELETE' })).status).toBe(200);
+    expect(store.state.get('airtable_sync')?.records_synced).toBe(0);
+    expect(store.state.get('airtable_sync')?.calls_used).toBe(2);
+  });
+
+  it('Airtable HTTP 404 (record already gone) counts as success: the lead is erased', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 404 }));
+    const { call, store } = setup(AT_ENV, { fetch: fetchMock as unknown as typeof fetch });
+    store.state.set('airtable_sync', { destination: 'airtable_sync', period: '2026-11', calls_used: 0, records_synced: 5, consecutive_429: 0, paused_until: null, pause_reason: null, last_call_at: null, updated_at: T0 });
+    seedDelivered(store, 1);
+    const res = await call('/leads/lead-1', { method: 'DELETE' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, deleted: true, airtable: 'already_deleted' });
+    expect(rowCount(store)).toBe(0);
+    expect(store.state.get('airtable_sync')).toMatchObject({ calls_used: 1, records_synced: 5 });
+  });
+
+  it.each([500, 429, 403, 401])('Airtable HTTP %i gives 502 UPSTREAM_FAILED and deletes nothing', async (status) => {
     const fetchMock = vi.fn(async () => new Response('{}', { status }));
     const { call, store } = setup(AT_ENV, { fetch: fetchMock as unknown as typeof fetch });
     seedDelivered(store, 1);
@@ -328,9 +412,60 @@ describe('erasure', () => {
     const { call, store } = setup(AT_ENV, { fetch: fetchMock as unknown as typeof fetch });
     seedLead(store, 1);
     seedOutbox(store, 'lead-1', 'airtable_sync', 'pending');
-    expect((await call('/leads/lead-1', { method: 'DELETE' })).status).toBe(200);
+    const res = await call('/leads/lead-1', { method: 'DELETE' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, deleted: true, airtable: 'not_synced' });
     expect(fetchMock).not.toHaveBeenCalled();
     expect(rowCount(store)).toBe(0);
+  });
+
+  it.each(['pending', 'dead', 'cancelled'] as const)('deletes the Airtable record when the sync row is %s but still holds a record id', async (status) => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+    const { call, store } = setup(AT_ENV, { fetch: fetchMock as unknown as typeof fetch });
+    seedLead(store, 1);
+    // e.g. a delivered row force-replayed back to pending, or a replay that then failed
+    seedOutbox(store, 'lead-1', 'airtable_sync', status, { external_ref: 'recTEST0002' });
+    const res = await call('/leads/lead-1', { method: 'DELETE' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ airtable: 'deleted' });
+    expect((fetchMock.mock.calls[0] as unknown as [string])[0]).toBe('http://airtable.local/v0/appTEST0001/Leads/recTEST0002');
+    expect(rowCount(store)).toBe(0);
+  });
+
+  it('refuses with 409 INVALID_STATE while the Airtable sync row is processing, and deletes nothing', async () => {
+    const fetchMock = vi.fn();
+    const { call, store } = setup(AT_ENV, { fetch: fetchMock as unknown as typeof fetch });
+    seedLead(store, 1);
+    seedOutbox(store, 'lead-1', 'airtable_sync', 'processing', { external_ref: 'recTEST0001' });
+    const res = await call('/leads/lead-1', { method: 'DELETE' });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ ok: false, error: { code: 'INVALID_STATE' } });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(store.leads).toHaveLength(1);
+  });
+
+  it('reports record_id_unknown (no invented id) when a delivered sync row has no record id', async () => {
+    const fetchMock = vi.fn();
+    const { call, store } = setup(AT_ENV, { fetch: fetchMock as unknown as typeof fetch });
+    seedLead(store, 1);
+    seedOutbox(store, 'lead-1', 'airtable_sync', 'delivered');
+    const body = (await (await call('/leads/lead-1', { method: 'DELETE' })).json()) as Record<string, unknown>;
+    expect(body).toMatchObject({ ok: true, deleted: true, airtable: 'record_id_unknown' });
+    expect(body.airtable_note).toMatch(/by hand/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('a lead older than the log retention window with no sync row reports airtable unknown', async () => {
+    const fetchMock = vi.fn();
+    const { call, store } = setup(AT_ENV, { fetch: fetchMock as unknown as typeof fetch });
+    seedLead(store, 1, { created_at: T0 - 45 * 86_400_000 });
+    seedLead(store, 2);
+    const old = (await (await call('/leads/lead-1', { method: 'DELETE' })).json()) as Record<string, unknown>;
+    expect(old).toMatchObject({ ok: true, deleted: true, airtable: 'unknown' });
+    expect(old.airtable_note).toBeTruthy();
+    const fresh = (await (await call('/leads/lead-2', { method: 'DELETE' })).json()) as Record<string, unknown>;
+    expect(fresh).toEqual({ ok: true, deleted: true, airtable: 'not_synced' });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
@@ -348,6 +483,18 @@ describe('destinations and stats', () => {
     expect(resumed.destination).toMatchObject({ paused_until: null, calls_used: 42 });
     expect((await post('/destinations/nope/pause', {})).status).toBe(404);
     expect((await post('/destinations/airtable_sync/pause', { until: 'garbage' })).status).toBe(422);
+  });
+
+  it.each(['meta_capi', 'webhook'])('rejects pause and resume for %s with 422 (the processor only honours airtable_sync)', async (dest) => {
+    const { post, store } = setup();
+    for (const action of ['pause', 'resume']) {
+      const res = await post(`/destinations/${dest}/${action}`, {});
+      expect(res.status).toBe(422);
+      const body = (await res.json()) as { error: { code: string; message: string } };
+      expect(body.error.code).toBe('VALIDATION_FAILED');
+      expect(body.error.message).toMatch(/Only airtable_sync/);
+    }
+    expect(store.state.get(dest)?.pause_reason ?? null).toBeNull();
   });
 
   it('stats reports leads per day, outbox counts, oldest pending age, dead count, airtable usage and step counts', async () => {
@@ -406,6 +553,129 @@ describe('retention', () => {
     expect(spy).toHaveBeenCalledWith({ olderThan: T0 - 10 * 86_400_000, dryRun: false });
     expect(store.logs).toHaveLength(1);
     expect(store.logs[0]).toMatchObject({ kind: 'retention', trigger_source: 'cron', outcome: 'success', meta: { leads: 3 } });
+  });
+
+  describe('with the Airtable mirror configured', () => {
+    const EXPIRED = T0 - 1000;
+    function seedExpired(store: Store, n: number, sync?: { status: 'delivered' | 'pending' | 'processing'; ref: string | null }) {
+      seedLead(store, n, { purge_after: EXPIRED + n });
+      if (sync) seedOutbox(store, `lead-${n}`, 'airtable_sync', sync.status, { external_ref: sync.ref });
+      seedOutbox(store, `lead-${n}`, 'webhook', 'delivered');
+    }
+    const lead = (store: Store, n: number) => store.leads.find((l) => l.id === `lead-${n}`)!;
+    const syncRow = (store: Store, n: number) => store.outbox.find((o) => o.lead_id === `lead-${n}` && o.destination === 'airtable_sync');
+    const run = (store: Store, fetchMock: unknown, env: Partial<Env> = {}) =>
+      runRetention({ ...AT_ENV, ...env } as Env, { dryRun: false, trigger: 'cron' }, { repos: createFakeRepos(store), now: () => T0, fetch: fetchMock as typeof fetch });
+
+    it('deletes the mirrored record before anonymizing, removes the sync row, counts the call and decrements records_synced', async () => {
+      const store = emptyStore();
+      store.state.set('airtable_sync', { destination: 'airtable_sync', period: '2026-11', calls_used: 0, records_synced: 3, consecutive_429: 0, paused_until: null, pause_reason: null, last_call_at: null, updated_at: T0 });
+      seedExpired(store, 1, { status: 'delivered', ref: 'recRET0001' });
+      seedExpired(store, 2, { status: 'pending', ref: null }); // never mirrored: no call needed
+      seedExpired(store, 3); // no sync row at all
+      seedLead(store, 4); // not expired
+      const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+      const r = await run(store, fetchMock);
+      expect(r).toMatchObject({ leads: 3, airtable: { deleted: 1, deferred: 0 } });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+      expect(url).toBe('http://airtable.local/v0/appTEST0001/Leads/recRET0001');
+      expect(init.method).toBe('DELETE');
+      for (const n of [1, 2, 3]) {
+        expect(lead(store, n)).toMatchObject({ email: null, phone_e164: null, first_name: null, last_name: null });
+        expect(syncRow(store, n)).toBeUndefined();
+      }
+      expect(lead(store, 4).email).not.toBeNull();
+      expect(store.outbox.filter((o) => o.destination === 'webhook')).toHaveLength(3); // other rows untouched
+      expect(store.state.get('airtable_sync')).toMatchObject({ calls_used: 1, records_synced: 2 });
+    });
+
+    it('treats a 404 as already deleted and anonymizes', async () => {
+      const store = emptyStore();
+      seedExpired(store, 1, { status: 'delivered', ref: 'recGONE' });
+      const r = await run(store, vi.fn(async () => new Response('{}', { status: 404 })));
+      expect(r).toMatchObject({ leads: 1, airtable: { deleted: 1, deferred: 0 } });
+      expect(lead(store, 1).email).toBeNull();
+      expect(syncRow(store, 1)).toBeUndefined();
+    });
+
+    it('a failed delete leaves that lead un-anonymized, logs a reason code without PII, and continues with the others', async () => {
+      const store = emptyStore();
+      seedExpired(store, 1, { status: 'delivered', ref: 'recFAIL' });
+      seedExpired(store, 2, { status: 'delivered', ref: 'recOK' });
+      const fetchMock = vi.fn(async (u: string) => new Response('{"error":"ada1@example.com"}', { status: u.endsWith('recFAIL') ? 500 : 200 }));
+      const r = await run(store, fetchMock);
+      expect(r).toMatchObject({ leads: 1, airtable: { deleted: 1, deferred: 1 } });
+      expect(lead(store, 1)).toMatchObject({ email: 'ada1@example.com', anonymized_at: null });
+      expect(syncRow(store, 1)?.external_ref).toBe('recFAIL'); // kept for the next run
+      expect(store.answers.some((a) => a.lead_id === 'lead-1')).toBe(true);
+      expect(lead(store, 2).email).toBeNull();
+      const failLog = store.logs.find((l) => l.lead_id === 'lead-1');
+      expect(failLog).toMatchObject({ kind: 'retention', outcome: 'error', http_status: 500, error_code: 'airtable_delete_failed' });
+      expect(JSON.stringify(store.logs)).not.toMatch(/example\.com|Ada|5550/);
+
+      // next run retries the lead that failed
+      const again = await run(store, vi.fn(async () => new Response('{}', { status: 200 })));
+      expect(again).toMatchObject({ leads: 1, airtable: { deleted: 1, deferred: 0 } });
+      expect(lead(store, 1).email).toBeNull();
+    });
+
+    it('respects the monthly call budget: no call, lead left for a later run', async () => {
+      const store = emptyStore();
+      store.state.set('airtable_sync', { destination: 'airtable_sync', period: '2026-11', calls_used: 900, records_synced: 3, consecutive_429: 0, paused_until: null, pause_reason: null, last_call_at: null, updated_at: T0 });
+      seedExpired(store, 1, { status: 'delivered', ref: 'recRET0001' });
+      seedExpired(store, 2); // needs no call: still anonymized
+      const fetchMock = vi.fn();
+      const r = await run(store, fetchMock);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(r).toMatchObject({ leads: 1, airtable: { deleted: 0, deferred: 1 } });
+      expect(lead(store, 1).anonymized_at).toBeNull();
+      expect(lead(store, 2).anonymized_at).toBe(T0);
+      expect(store.logs.find((l) => l.action === 'retention_airtable_delete')).toMatchObject({ outcome: 'paused', error_code: 'airtable_budget' });
+    });
+
+    it('a 429 stops further deletes this run; a sync in progress defers that lead', async () => {
+      const store = emptyStore();
+      seedExpired(store, 1, { status: 'delivered', ref: 'recA' });
+      seedExpired(store, 2, { status: 'delivered', ref: 'recB' });
+      seedExpired(store, 3, { status: 'processing', ref: null });
+      const fetchMock = vi.fn(async () => new Response('{}', { status: 429 }));
+      const r = await run(store, fetchMock);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(r).toMatchObject({ leads: 0, airtable: { deleted: 0, deferred: 3 } });
+      expect(store.leads.every((l) => l.anonymized_at === null)).toBe(true);
+      expect(store.logs.find((l) => l.lead_id === 'lead-3')).toMatchObject({ error_code: 'airtable_sync_in_progress' });
+    });
+
+    it('caps Airtable deletes per run', async () => {
+      const store = emptyStore();
+      for (let n = 1; n <= 12; n++) seedExpired(store, n, { status: 'delivered', ref: `rec${n}` });
+      const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+      const r = await run(store, fetchMock);
+      expect(fetchMock).toHaveBeenCalledTimes(10);
+      expect(r).toMatchObject({ leads: 10, airtable: { deleted: 10, deferred: 2 } });
+    });
+
+    it('with Airtable disabled behaves as before: no call, sync rows untouched', async () => {
+      const store = emptyStore();
+      store.purgeable = 1;
+      seedExpired(store, 1, { status: 'delivered', ref: 'recRET0001' });
+      const fetchMock = vi.fn();
+      const r = await run(store, fetchMock, { AIRTABLE_ENABLED: 'false' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(r).toEqual({ dry_run: false, leads: 1, logs: 0, events: 0 });
+      expect(r.airtable).toBeUndefined();
+      expect(syncRow(store, 1)?.external_ref).toBe('recRET0001');
+    });
+
+    it('a dry run makes no Airtable call', async () => {
+      const store = emptyStore();
+      seedExpired(store, 1, { status: 'delivered', ref: 'recRET0001' });
+      const fetchMock = vi.fn();
+      await runRetention(AT_ENV as unknown as Env, { dryRun: true, trigger: 'manual' }, { repos: createFakeRepos(store), now: () => T0, fetch: fetchMock as unknown as typeof fetch });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(lead(store, 1).email).not.toBeNull();
+    });
   });
 
   it('runRetention logs an error and rethrows when the repository fails', async () => {

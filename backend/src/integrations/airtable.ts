@@ -4,7 +4,7 @@
  * UNVERIFIED against live Airtable: upsert semantics and the monthly-limit 429 body.
  */
 import { AIRTABLE_FIELDS, AIRTABLE_LIMITS, AIRTABLE_MERGE_FIELD, type AirtableLeadFields } from '@funnel/shared';
-import type { AirtableLeadView } from '../db/types';
+import type { AirtableLeadView, DestinationStateRepository } from '../db/types';
 import type { Env } from '../env';
 import { classifyTransportFailure, readBodyText, timedFetch, type FetchLike, type SendResult } from './common';
 
@@ -55,6 +55,56 @@ export function buildAirtableBody(views: readonly AirtableLeadView[]) {
       return { fields };
     }),
   };
+}
+
+export const AIRTABLE_DELETE_TIMEOUT_MS = 10_000;
+
+export type AirtableDeleteResult =
+  /** 2xx: the record was removed now. records_synced was decremented. */
+  | { kind: 'deleted'; status: number }
+  /** 404: the record is already gone (deleted by hand or by an earlier run). Treated as success. */
+  | { kind: 'already_gone'; status: 404 }
+  | { kind: 'not_configured' }
+  /** Network, timeout or any other non-2xx. `status` null for network/timeout. */
+  | { kind: 'failed'; status: number | null; rateLimited: boolean; error: string };
+
+/**
+ * One Airtable DELETE for a mirrored record, shared by erasure (DELETE /api/admin/leads/:id) and the retention purge.
+ * The call is counted in destination_state before it is made, like the sync does. A 2xx decrements records_synced
+ * (never below 0) so the record-cap guard does not drift. A 404 counts as success: the record is already gone.
+ * UNVERIFIED against live Airtable: a wrong base or table also answers 404, so a misconfigured base would make
+ * deletions look successful; check AIRTABLE_BASE_ID and AIRTABLE_TABLE when erasures report already_deleted.
+ */
+export async function deleteAirtableRecord(
+  env: Env,
+  recordId: string,
+  state: DestinationStateRepository,
+  f: typeof fetch,
+  now: () => number,
+): Promise<AirtableDeleteResult> {
+  const base = env.AIRTABLE_BASE_ID;
+  const table = env.AIRTABLE_TABLE;
+  const token = env.AIRTABLE_TOKEN;
+  if (!recordId || !base || !table || !token) return { kind: 'not_configured' };
+  const apiBase = (env.AIRTABLE_API_BASE || DEFAULT_AIRTABLE_API_BASE).replace(/\/+$/, '');
+  await state.recordCallStarted('airtable_sync', now());
+  let status: number;
+  try {
+    const res = await f(`${apiBase}/v0/${encodeURIComponent(base)}/${encodeURIComponent(table)}/${encodeURIComponent(recordId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(AIRTABLE_DELETE_TIMEOUT_MS),
+    });
+    status = res.status;
+  } catch {
+    await state.recordCallResult('airtable_sync', { now: now(), got429: false, recordsCreated: 0 });
+    return { kind: 'failed', status: null, rateLimited: false, error: 'Airtable delete request failed (network or timeout)' };
+  }
+  const ok = status >= 200 && status < 300;
+  await state.recordCallResult('airtable_sync', { now: now(), got429: status === 429, recordsCreated: 0, recordsDeleted: ok ? 1 : 0 });
+  if (ok) return { kind: 'deleted', status };
+  if (status === 404) return { kind: 'already_gone', status: 404 };
+  return { kind: 'failed', status, rateLimited: status === 429, error: `Airtable delete returned HTTP ${status}` };
 }
 
 export type AirtableBatchResult =

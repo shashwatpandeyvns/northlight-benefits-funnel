@@ -1,6 +1,6 @@
 # Benefits qualification funnel
 
-Status (2026-11-14): built in parallel work packages and not yet integrated or end-to-end tested. Nothing is deployed. No live Airtable sync and no live Meta event has happened. The verification state is in "What is and is not verified" below and in `TASK_TRACKER.md`.
+Status (2026-11-15): deployed on the Cloudflare Workers free tier at https://shashwat-funnel.funnel-backend.workers.dev (details in `docs/DEPLOYMENT.md`). Airtable sync has been verified live. Meta Pixel and Conversions API are implemented and tested against a local mock only; they are NOT verified live (pending a Meta access token) and ship disabled. n8n is not used: delivery runs through the Worker's transactional outbox plus Cron Triggers (assumption: this satisfies the brief's automation layer, see `docs/SUBMISSION_NOTE.md`). The headline variant is chosen with the query parameter `?p=<id>`. The verification state is in "What is and is not verified" below and in `TASK_TRACKER.md`.
 
 ## What this is
 
@@ -71,14 +71,15 @@ Operations: `docs/RUNBOOK.md`. Airtable base setup: `docs/AIRTABLE_SETUP.md`.
 
 Verified locally by the WP-E work package (2026-11-14): admin API and retention unit tests (30 tests, against an in-memory fake of the repositories), lint of the files it owns. Other packages' results are recorded in their hand-off notes and in `TASK_TRACKER.md`.
 
-Not verified: any deployment to Cloudflare; any call to real Airtable or Meta (everything was built against local mocks, and Airtable upsert and 429 behavior are marked UNVERIFIED); end-to-end browser runs; admin routes against a real D1 (only the fake); legal review of consent, privacy and terms text.
+Verified live: the deployment on Cloudflare Workers (live checks listed in `docs/DEPLOYMENT.md`) and the Airtable sync.
+
+Not verified: any call to real Meta (Pixel and CAPI were tested against a local mock only, pending a token); Airtable 429 and monthly-limit behavior (local mock only, marked UNVERIFIED); mobile and in-app browsers on the live site; legal review of consent, privacy and terms text.
 
 ## Open items for the owner
 
 - Verify the "$4,152 every month" benefit claim against SSA before launch. It is copied from the reference and flagged unverified in code.
 - Legal review of the consent text, privacy policy and terms.
-- Cloudflare login for deployment; Airtable base and token for the mirror.
-- Meta is skipped by decision: no account, no live test events. Match quality is low by design (health-data policy, generic events only).
+- Meta: supply a Conversions API token and pixel id, then run a live Test Events check. Until then Meta stays disabled and unverified. Match quality is low by design (health-data policy, generic events only).
 
 ## Documents
 

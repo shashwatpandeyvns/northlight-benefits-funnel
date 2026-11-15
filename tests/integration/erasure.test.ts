@@ -1,6 +1,6 @@
 /**
  * Erasure end to end: DELETE /api/admin/leads/:id removes the Airtable record FIRST and the D1 rows only afterwards.
- * An Airtable 404 or 5xx blocks the erasure with 502 and leaves the lead in place.
+ * An Airtable 5xx blocks the erasure with 502 and leaves the lead in place; a 404 (record already gone) counts as success.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { startWorker } from './support/harness';
@@ -45,7 +45,7 @@ describe('erasure with Airtable', () => {
     expect(await at.records()).toHaveLength(1);
     const res = await w.admin(`/leads/${id}`, { method: 'DELETE' });
     expect(res.status, JSON.stringify(res.json)).toBe(200);
-    expect(res.json).toEqual({ ok: true, deleted: true });
+    expect(res.json).toEqual({ ok: true, deleted: true, airtable: 'deleted' });
     const del = (await at.requests()).filter((r) => r.method === 'DELETE');
     expect(del).toHaveLength(1);
     expect(del[0].path).toBe(`/v0/${AT_BASE}/${AT_TABLE}/${recordId}`);
@@ -72,21 +72,64 @@ describe('erasure with Airtable', () => {
     expect(await at.records()).toHaveLength(0);
   });
 
-  it('Airtable 404 (record already gone) blocks the erasure with 502 and keeps the lead', async () => {
+  it('Airtable 404 (record already gone) counts as success: the lead is erased and reported already_deleted', async () => {
     const { id, recordId } = await syncedLead();
     expect(await at.deleteRecord(AT_BASE, AT_TABLE, recordId)).toBe(200);
     const res = await w.admin(`/leads/${id}`, { method: 'DELETE' });
-    expect(res.status).toBe(502);
-    expect(res.json.error.code).toBe('UPSTREAM_FAILED');
-    expect(leadRows(id)).toBe(1);
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(res.json).toEqual({ ok: true, deleted: true, airtable: 'already_deleted' });
+    const del = (await at.requests()).filter((r) => r.method === 'DELETE');
+    expect(del.at(-1)?.status).toBe(404);
+    expect(leadRows(id)).toBe(0);
   });
 
   it('a lead that never reached Airtable is erased locally without calling Airtable', async () => {
     const { lead } = await w.submitLead(); // not processed: outbox row still pending
     const res = await w.admin(`/leads/${lead!.id}`, { method: 'DELETE' });
     expect(res.status).toBe(200);
+    expect(res.json.airtable).toBe('not_synced');
     expect((await at.requests()).filter((r) => r.method === 'DELETE')).toHaveLength(0);
     expect(leadRows(lead!.id)).toBe(0);
+  });
+
+  it('retention deletes the mirrored Airtable record before anonymizing, then drops the sync row', async () => {
+    const { id, recordId } = await syncedLead();
+    const before = w.sql<{ calls_used: number; records_synced: number }>(
+      "SELECT calls_used, records_synced FROM destination_state WHERE destination = 'airtable_sync'",
+    )[0]!;
+    w.sql('UPDATE leads SET purge_after = ? WHERE id = ?', Date.now() - 1000, id);
+    const res = await w.admin('/retention/run', { method: 'POST', body: { dry_run: false } });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(res.json.airtable).toMatchObject({ deleted: 1, deferred: 0 });
+    const del = (await at.requests()).filter((r) => r.method === 'DELETE');
+    expect(del.map((r) => r.path)).toContain(`/v0/${AT_BASE}/${AT_TABLE}/${recordId}`);
+    expect(await at.records()).toHaveLength(0);
+    const lead = w.sql<{ email: string | null; anonymized_at: number | null }>('SELECT email, anonymized_at FROM leads WHERE id = ?', id)[0]!;
+    expect(lead.email).toBeNull();
+    expect(lead.anonymized_at).not.toBeNull();
+    expect(w.sql<{ n: number }>("SELECT COUNT(*) AS n FROM outbox WHERE lead_id = ? AND destination = 'airtable_sync'", id)[0]!.n).toBe(0);
+    const after = w.sql<{ calls_used: number; records_synced: number }>(
+      "SELECT calls_used, records_synced FROM destination_state WHERE destination = 'airtable_sync'",
+    )[0]!;
+    expect(after.calls_used).toBe(before.calls_used + 1);
+    expect(after.records_synced).toBe(Math.max(0, before.records_synced - 1));
+  });
+
+  it('retention leaves the lead un-anonymized when the Airtable delete fails, and retries on the next run', async () => {
+    const { id } = await syncedLead();
+    w.sql('UPDATE leads SET purge_after = ? WHERE id = ?', Date.now() - 1000, id);
+    await at.config({ mode: 'server_error', times: 1 });
+    const first = await w.admin('/retention/run', { method: 'POST', body: { dry_run: false } });
+    expect(first.json.airtable).toMatchObject({ deleted: 0, deferred: 1 });
+    expect(w.sql<{ email: string | null }>('SELECT email FROM leads WHERE id = ?', id)[0]!.email).not.toBeNull();
+    const log = w.sql<{ error_code: string; message: string | null }>(
+      "SELECT error_code, message FROM execution_logs WHERE kind = 'retention' AND lead_id = ? ORDER BY id DESC", id,
+    )[0]!;
+    expect(log.error_code).toBe('airtable_delete_failed');
+    expect(log.message).toBeNull();
+    const second = await w.admin('/retention/run', { method: 'POST', body: { dry_run: false } });
+    expect(second.json.airtable).toMatchObject({ deleted: 1, deferred: 0 });
+    expect(w.sql<{ email: string | null }>('SELECT email FROM leads WHERE id = ?', id)[0]!.email).toBeNull();
   });
 
   it('unknown lead id is 404', async () => {

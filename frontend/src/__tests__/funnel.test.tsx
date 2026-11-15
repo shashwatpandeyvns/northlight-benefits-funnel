@@ -19,6 +19,10 @@ import {
 } from '@funnel/shared';
 import type { AnswerMap, QuestionId } from '@funnel/shared';
 import { uiConfig } from '../lib/config';
+import { pathForTarget } from '../lib/flow';
+import { guardRedirect } from '../lib/guards';
+import type { AppState } from '../lib/store';
+import { parseRetryAfter, submitFailureMessage } from '../lib/submit';
 import { flushEvents } from '../lib/events';
 import { questionProgress } from '../screens/QuestionScreen';
 import {
@@ -257,6 +261,48 @@ describe('submit', () => {
     expect(keys.size).toBe(1);
   });
 
+  it('a persistent 429 shows the too-many-attempts message with the Retry-After wait', async () => {
+    const api = installApi();
+    api.leadReplies = [
+      () => json(429, { ok: false, error: { code: 'RATE_LIMITED', message: 'x' }, request_id: 'r' }, { 'Retry-After': '120' }),
+    ];
+    const user = setup('/');
+    renderApp();
+    await reachContact(user);
+    await fillContact(user);
+    await user.click(screen.getByTestId('contact-submit'));
+    const panel = await screen.findByTestId('submit-error');
+    expect(panel).toHaveAttribute('data-kind', 'rate_limited');
+    expect(panel.textContent).toContain('Too many attempts');
+    expect(panel.textContent).toContain('about 2 minutes');
+    expect(panel.textContent).not.toContain('Check your connection');
+  });
+
+  it('a persistent network error keeps the connection message', async () => {
+    const api = installApi();
+    api.leadReplies = [() => Promise.reject(new TypeError('network'))];
+    const user = setup('/');
+    renderApp();
+    await reachContact(user);
+    await fillContact(user);
+    await user.click(screen.getByTestId('contact-submit'));
+    const panel = await screen.findByTestId('submit-error');
+    expect(panel).toHaveAttribute('data-kind', 'network');
+    expect(panel.textContent).toContain('Check your connection');
+  });
+
+  it('maps failures to messages and parses Retry-After', () => {
+    expect(parseRetryAfter('30')).toBe(30);
+    expect(parseRetryAfter(null)).toBeNull();
+    expect(parseRetryAfter('soon')).toBeNull();
+    expect(parseRetryAfter(new Date(1_000_000 + 90_000).toUTCString(), 1_000_000)).toBe(90);
+    expect(submitFailureMessage({ kind: 'failed', status: 429 }).detail).toContain('a few minutes');
+    expect(submitFailureMessage({ kind: 'failed', status: 429, retryAfterSeconds: 45 }).detail).toContain('about 45 seconds');
+    expect(submitFailureMessage({ kind: 'failed', status: 429, retryAfterSeconds: 60 }).detail).toContain('about a minute');
+    expect(submitFailureMessage({ kind: 'failed', status: 0 }).kind).toBe('network');
+    expect(submitFailureMessage({ kind: 'failed', status: 503 }).kind).toBe('network');
+  });
+
   it('retries a network error and a 429, then succeeds', async () => {
     const api = installApi();
     api.leadReplies = [
@@ -359,7 +405,7 @@ describe('guards', () => {
     await waitFor(() => expect(window.location.pathname).toBe('/'));
   });
 
-  it('redirects /contact to / when the email is not in memory', async () => {
+  it('redirects /contact to /email (answers kept) when the email is not in memory', async () => {
     installApi();
     const user = setup('/');
     renderApp();
@@ -368,8 +414,29 @@ describe('guards', () => {
       window.history.pushState({ idx: 9 }, '', '/contact');
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
-    await screen.findByTestId('start-yes');
-    expect(window.location.pathname).toBe('/');
+    await screen.findByTestId('email-submit');
+    expect(window.location.pathname).toBe('/email');
+  });
+
+  it('guardRedirect: contact with complete answers but no valid email goes to the email route', () => {
+    const answers: AnswerMap = {};
+    let id: QuestionId | typeof EMAIL_STEP = QUESTIONS[0]!.id;
+    for (let i = 0; i < 40 && id !== EMAIL_STEP; i++) {
+      const q: (typeof QUESTIONS)[number] = QUESTIONS.find((x) => x.id === id)!;
+      const value = q.id === 'receiving_ben' ? 'none' : q.id === 'page_sm72h5' ? 'gt_20_hours' : q.options[0]!.value;
+      const next = resolveNext(q.id, value, answers);
+      answers[q.id] = value;
+      id = next;
+    }
+    expect(id).toBe(EMAIL_STEP);
+    const base = { startAnswer: 'yes', answers, email: '' } as unknown as AppState;
+    expect(guardRedirect({ kind: 'contact' }, base)).toBe(pathForTarget(EMAIL_STEP));
+    expect(pathForTarget(EMAIL_STEP)).toBe('/email');
+    expect(guardRedirect({ kind: 'contact' }, { ...base, email: 'not-an-email' })).toBe('/email');
+    expect(guardRedirect({ kind: 'contact' }, { ...base, email: 'ada@example.com' })).toBeNull();
+    // incomplete answers or no start answer still go to the start
+    expect(guardRedirect({ kind: 'contact' }, { ...base, answers: {} })).toBe('/');
+    expect(guardRedirect({ kind: 'contact' }, { ...base, startAnswer: null })).toBe('/');
   });
 });
 

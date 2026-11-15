@@ -68,7 +68,43 @@ export interface Worker {
   scheduled(cron: string): Promise<Response>;
   /** Runs SQL against the local D1 sqlite file (test-only backdating and inspection). Returns rows for SELECT. */
   sql<T = any>(query: string, ...params: Param[]): T[];
+  /** Processor-level failures (record_failed, claim_failed, processor_failed) from execution_logs, oldest first. */
+  failureLogs(): Array<Record<string, unknown>>;
   stop(): Promise<void>;
+}
+
+/** True for SQLITE_BUSY / SQLITE_LOCKED (and their extended codes) from node:sqlite. */
+function isBusy(e: unknown): boolean {
+  const err = e as { errcode?: number; message?: string };
+  const primary = typeof err?.errcode === 'number' ? err.errcode & 0xff : -1;
+  return primary === 5 || primary === 6 || /database is (locked|busy)/i.test(err?.message ?? '');
+}
+
+/**
+ * busy_timeout covers most contention with the Worker's own writes, but not every case (for example a WAL read
+ * snapshot that must be upgraded to a write). Retry the whole statement a few times before failing the test.
+ */
+function withBusyRetry<T>(fn: () => T, attempts = 20, delayMs = 100): T {
+  for (let i = 1; ; i += 1) {
+    try {
+      return fn();
+    } catch (e) {
+      if (!isBusy(e) || i >= attempts) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+    }
+  }
+}
+
+/** Prints processor-level failures from execution_logs when the current test fails (they explain most flakes). */
+export function reportFailureLogsOnFail(ctx: { onTestFailed: (fn: () => void) => void }, w: () => Worker | undefined): void {
+  ctx.onTestFailed(() => {
+    try {
+      const rows = w()?.failureLogs() ?? [];
+      if (rows.length > 0) console.error(`execution_logs failures:\n${JSON.stringify(rows, null, 2)}`);
+    } catch (e) {
+      console.error('could not read execution_logs', e);
+    }
+  });
 }
 
 function findSqlite(dir: string): string {
@@ -211,12 +247,23 @@ export async function startWorker(options: WorkerOptions = {}): Promise<Worker> 
     admin,
     submitLead,
     scheduled: (cron) => request(`/cdn-cgi/handler/scheduled?cron=${encodeURIComponent(cron).replace(/%20/g, '+')}`),
-    sql: <T = any>(query: string, ...params: Param[]): T[] => {
-      const stmt = openDb().prepare(query);
-      if (/^\s*select/i.test(query)) return stmt.all(...params) as T[];
-      stmt.run(...params);
-      return [];
-    },
+    sql: <T = any>(query: string, ...params: Param[]): T[] =>
+      withBusyRetry(() => {
+        const stmt = openDb().prepare(query);
+        if (/^\s*select/i.test(query)) return stmt.all(...params) as T[];
+        stmt.run(...params);
+        return [];
+      }),
+    failureLogs: () =>
+      withBusyRetry(
+        () =>
+          openDb()
+            .prepare(
+              `SELECT id, kind, trigger_source, destination, outcome, error_code, message, created_at FROM execution_logs
+               WHERE error_code IN ('record_failed', 'claim_failed', 'processor_failed') ORDER BY id`,
+            )
+            .all() as Array<Record<string, unknown>>,
+      ),
     stop: async () => {
       try {
         (db as DatabaseSync | null)?.close();

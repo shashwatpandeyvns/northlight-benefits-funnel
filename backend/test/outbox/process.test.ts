@@ -1,6 +1,7 @@
 /** TC-O1..TC-O12 against a fake Repositories, using the webhook and Meta senders with a mocked fetch. */
 import { describe, expect, it } from 'vitest';
-import { processOutbox } from '../../src/outbox';
+import { REQUEST_TIMEOUT_MS } from '../../src/integrations/common';
+import { CLAIM_CHUNK, processOutbox } from '../../src/outbox';
 import type { Env } from '../../src/env';
 import { baseEnv, createWorld, json, metaEnv, mockFetch, type FakeWorld } from './fake-repos';
 
@@ -230,13 +231,60 @@ describe('processOutbox', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('stored errors are scrubbed of emails and phone-like digits', async () => {
-    const w = setup();
-    const { fn } = mockFetch([() => new Response('bad lead1@example.com +1 555 010 0101', { status: 400 })]);
+  it('stored errors carry the HTTP status only, never the receiver body', async () => {
+    const w = setup('webhook', 2);
+    const { fn } = mockFetch([
+      () => new Response('bad lead1@example.com +1 555 010 0101 name=Ada', { status: 400 }),
+      () => new Response('{"echo":"Ada Example","ssn_like":"12-34"}', { status: 503 }),
+    ]);
     await run(w, webhookEnv(), fn);
-    const err = w.outbox.get('ob1')!.last_error ?? '';
-    expect(err).not.toMatch(/example\.com/);
-    expect(err).not.toMatch(/555/);
+    expect(w.outbox.get('ob1')!.last_error).toBe('HTTP 400');
+    expect(w.outbox.get('ob2')!.last_error).toBe('HTTP 503');
+    const logged = JSON.stringify(w.logs);
+    expect(logged).not.toMatch(/example\.com|555|Ada|echo/);
+  });
+
+  it('meta_capi failures store the status only', async () => {
+    const w = setup('meta_capi');
+    const { fn } = mockFetch([() => new Response('{"error":{"message":"Invalid parameter fbp=fb.1.1700000000000.1234567890"}}', { status: 400 })]);
+    await run(w, metaEnv(), fn);
+    expect(w.outbox.get('ob1')).toMatchObject({ status: 'dead', last_error: 'HTTP 400', last_status_code: 400 });
+    expect(JSON.stringify(w.logs)).not.toContain('fbp=');
+  });
+
+  it('claims Meta/webhook rows in chunks that fit the lease (batch x timeout never exceeds it)', async () => {
+    const w = setup('webhook', 25);
+    const limits: number[] = [];
+    const claimDue = w.repos.outbox.claimDue;
+    w.repos.outbox.claimDue = async (o) => {
+      // Airtable (cancelled here: not configured) makes no per-row HTTP call; only Meta/webhook claims matter.
+      if (!o.destinations.includes('airtable_sync')) limits.push(o.limit);
+      return claimDue(o);
+    };
+    const { fn, calls } = mockFetch([() => json(200)]);
+    const r = await run(w, webhookEnv(), fn, { limit: 25 });
+    expect(r).toMatchObject({ claimed: 25, delivered: 25 });
+    expect(calls).toHaveLength(25);
+    expect(CLAIM_CHUNK * (REQUEST_TIMEOUT_MS + 2_000)).toBeLessThanOrEqual(120_000);
+    expect(Math.max(...limits)).toBeLessThanOrEqual(CLAIM_CHUNK);
+    expect(limits.reduce((a, b) => a + b, 0)).toBe(25);
+  });
+
+  it('a run whose claim was lost does not overwrite the newer outcome (logged as stale_claim)', async () => {
+    const w = setup();
+    // While the slow run is waiting on the receiver, its lease expires and another run re-claims and delivers.
+    const { fn } = mockFetch([
+      async () => {
+        w.clock.now += 121_000;
+        const other = await w.repos.outbox.claimDue({ now: w.clock.now, limit: 1, leaseMs: 120_000, destinations: ['webhook'] });
+        await w.repos.outbox.markDelivered('ob1', { now: w.clock.now, statusCode: 200, claim: other[0]! });
+        return json(500);
+      },
+    ]);
+    const r = await run(w, webhookEnv(), fn);
+    expect(r).toMatchObject({ claimed: 1, delivered: 0, retried: 0 });
+    expect(w.outbox.get('ob1')).toMatchObject({ status: 'delivered', last_status_code: 200, attempts: 2 });
+    expect(w.logs.some((l) => l.outcome === 'skipped' && l.error_code === 'stale_claim')).toBe(true);
   });
 
   it('meta_capi rows work through the processor (delivered)', async () => {

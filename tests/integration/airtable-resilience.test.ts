@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- rows and JSON from the Worker are untyped */
 /** Airtable 5xx retry with backoff, and record-cap pause then operator resume, against the local Airtable mock. */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { startWorker } from './support/harness';
+import { reportFailureLogsOnFail, startWorker } from './support/harness';
 import type { Worker } from './support/harness';
 import { airtableVars, startAirtable } from './support/mocks';
 import type { AirtableControl } from './support/mocks';
@@ -17,8 +17,13 @@ afterAll(async () => {
   await w?.stop();
   await at?.mock.stop();
 });
-beforeEach(async () => {
+beforeEach(async (ctx) => {
+  reportFailureLogsOnFail(ctx, () => w);
+  // Each test starts from a clean Airtable side: empty mock, no unfinished sync rows left by an earlier test,
+  // and a fresh quota/pause row (recreated on first use), so the tests do not depend on order or on each other.
   await at.reset();
+  w.sql("UPDATE outbox SET status = 'cancelled', locked_until = NULL WHERE destination = 'airtable_sync' AND status IN ('pending', 'processing')");
+  w.sql("DELETE FROM destination_state WHERE destination = 'airtable_sync'");
 });
 
 const row = (leadId: string): any =>
@@ -58,8 +63,6 @@ describe('Airtable 5xx', () => {
 
 describe('Airtable record cap', () => {
   it('pauses the destination on the cap, keeps rows pending, and resumes (with records_synced) after the operator frees space', async () => {
-    // earlier test synced one record and the mock was reset: tell the Worker the base is empty again
-    await w.admin('/destinations/airtable_sync/resume', { method: 'POST', body: { records_synced: 0 } });
     await at.config({ recordCap: 2 });
     const leads = [];
     for (let i = 0; i < 3; i += 1) leads.push((await w.submitLead()).lead!);

@@ -1,6 +1,6 @@
 # AIRTABLE_SETUP
 
-Status 2026-11-14: written from the code contract and `docs/COST_VERIFICATION.md`. No Airtable account was used for this project, so no base exists and nothing in this file was checked against live Airtable. Items marked UNVERIFIED must be confirmed by whoever creates the base.
+Status 2026-11-15: written on 2026-11-14 from the code contract and `docs/COST_VERIFICATION.md`, before any Airtable account was used. Since then the sync has been verified live on the deployed Worker (`docs/DEPLOYMENT.md`). Items still marked UNVERIFIED (429 and monthly-limit handling, delete semantics) were not part of that live check.
 
 Airtable is a downstream mirror. D1 is the source of truth and the admin export reads D1 only. The mirror can be off, paused or broken without losing a lead.
 

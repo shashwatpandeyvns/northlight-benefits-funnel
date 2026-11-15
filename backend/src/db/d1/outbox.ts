@@ -1,8 +1,14 @@
 import type { OutboxDestination, OutboxStatus } from '@funnel/shared';
 import type { OutboxListFilter, OutboxRepository, OutboxRow, Page } from '../types';
-import { MAX_IN_PARAMS, chunk, clampLimit, decodeCursor, encodeCursor, placeholders, truncate } from './util';
+import { chunk, clampLimit, decodeCursor, encodeCursor, placeholders, truncate } from './util';
 
 const REPLAYABLE: readonly OutboxStatus[] = ['dead', 'cancelled', 'pending'];
+
+/**
+ * Claim fence for the mark* writes (binds: id, attempts, locked_until). Every claim increments attempts and sets
+ * a new lease, so a run whose lease expired cannot overwrite the state written by the run that re-claimed the row.
+ */
+const FENCE = `id = ? AND status = 'processing' AND attempts = ? AND locked_until IS ?`;
 
 function buildFilter(filter: Omit<OutboxListFilter, 'limit' | 'cursor'>): { where: string[]; params: unknown[] } {
   const where: string[] = [];
@@ -45,53 +51,65 @@ export function createOutboxRepository(db: D1Database): OutboxRepository {
     },
 
     async markDelivered(id, r) {
-      await db
+      const res = await db
         .prepare(
           `UPDATE outbox SET status = 'delivered', delivered_at = ?, locked_until = NULL, last_status_code = ?,
-             last_error = NULL, external_ref = COALESCE(?, external_ref), updated_at = ? WHERE id = ?`,
+             last_error = NULL, external_ref = COALESCE(?, external_ref), updated_at = ? WHERE ${FENCE}`,
         )
-        .bind(r.now, r.statusCode, r.externalRef ?? null, r.now, id)
+        .bind(r.now, r.statusCode, r.externalRef ?? null, r.now, id, r.claim.attempts, r.claim.locked_until)
         .run();
+      return res.meta.changes > 0;
     },
 
     async markRetry(id, r) {
-      await db
+      const res = await db
         .prepare(
           `UPDATE outbox SET status = 'pending', next_attempt_at = ?, locked_until = NULL, last_status_code = ?,
-             last_error = ?, updated_at = ? WHERE id = ?`,
+             last_error = ?, updated_at = ? WHERE ${FENCE}`,
         )
-        .bind(r.nextAttemptAt, r.statusCode, truncate(r.error), r.now, id)
+        .bind(r.nextAttemptAt, r.statusCode, truncate(r.error), r.now, id, r.claim.attempts, r.claim.locked_until)
         .run();
+      return res.meta.changes > 0;
     },
 
     async markDead(id, r) {
-      await db
+      const res = await db
         .prepare(
           `UPDATE outbox SET status = 'dead', locked_until = NULL, last_status_code = ?, last_error = ?, updated_at = ?
-           WHERE id = ?`,
+           WHERE ${FENCE}`,
         )
-        .bind(r.statusCode, truncate(r.error), r.now, id)
+        .bind(r.statusCode, truncate(r.error), r.now, id, r.claim.attempts, r.claim.locked_until)
         .run();
+      return res.meta.changes > 0;
     },
 
     async markCancelled(id, r) {
-      await db
-        .prepare(`UPDATE outbox SET status = 'cancelled', locked_until = NULL, last_error = ?, updated_at = ? WHERE id = ?`)
-        .bind(truncate(r.reason), r.now, id)
+      const res = await db
+        .prepare(`UPDATE outbox SET status = 'cancelled', locked_until = NULL, last_error = ?, updated_at = ? WHERE ${FENCE}`)
+        .bind(truncate(r.reason), r.now, id, r.claim.attempts, r.claim.locked_until)
         .run();
+      return res.meta.changes > 0;
     },
 
-    async defer(ids, r) {
-      for (const part of chunk(ids, MAX_IN_PARAMS)) {
-        await db
-          .prepare(
-            `UPDATE outbox SET status = 'pending', next_attempt_at = ?, locked_until = NULL,
-               attempts = MAX(attempts - 1, 0), updated_at = ?
-             WHERE status = 'processing' AND id IN (${placeholders(part.length)})`,
-          )
-          .bind(r.nextAttemptAt, r.now, ...part)
-          .run();
+    async defer(rows, r) {
+      // Same fence as the mark* writes: a stale run must not hand back a row (and its attempt) that another run
+      // has re-claimed since.
+      let applied = 0;
+      for (const part of chunk(rows, 30)) {
+        const results = await db.batch(
+          part.map((row) =>
+            db
+              .prepare(
+                `UPDATE outbox SET status = 'pending', next_attempt_at = ?, locked_until = NULL,
+                   attempts = MAX(attempts - 1, 0), updated_at = ?
+                 WHERE ${FENCE}`,
+              )
+              .bind(r.nextAttemptAt, r.now, row.id, row.attempts, row.locked_until),
+          ),
+        );
+        for (const res of results) applied += res.meta.changes > 0 ? 1 : 0;
       }
+      return applied;
     },
 
     async replay(id, opts) {

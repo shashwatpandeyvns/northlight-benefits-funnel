@@ -1,6 +1,6 @@
 # RUNBOOK
 
-Status 2026-11-14: nothing is deployed. Every command is marked "run locally on 2026-11-14" (it was executed on the local Windows machine) or "not run". Commands marked "not run" are untested instructions. All `curl` examples use a local base URL and placeholder token.
+Status 2026-11-15: deployed at https://shashwat-funnel.funnel-backend.workers.dev (`docs/DEPLOYMENT.md`); the commands below were written for and run against a local Worker. Every command is marked "run locally on 2026-11-14" (it was executed on the local Windows machine) or "not run". Commands marked "not run" are untested instructions. All `curl` examples use a local base URL and placeholder token.
 
 Convention: `BASE=http://127.0.0.1:8787`, `TOKEN=<value of ADMIN_TOKEN from backend/.dev.vars>`. Never paste a real token into a ticket or chat.
 
@@ -31,6 +31,7 @@ All admin calls need `Authorization: Bearer $TOKEN`, return `Cache-Control: no-s
 | Lead detail | `curl -H "Authorization: Bearer $TOKEN" $BASE/api/admin/leads/<id>` | not run |
 | Export CSV, no answers | `node scripts/admin/export.mjs --out leads.csv` | not run |
 | Export with answers and consents | `node scripts/admin/export.mjs --include-answers --include-consents --out leads-full.csv` | not run |
+| Export with attribution (UTM, click ids, landing URL, referrer) | `node scripts/admin/export.mjs --include-attribution --out leads-attribution.csv` | not run |
 | Export JSON for a date range | `node scripts/admin/export.mjs --format json --from 2026-11-01T00:00:00Z --to 2026-12-01T00:00:00Z` | not run |
 
 Export files contain personal data and, with `--include-answers`, sensitive answers. Store them encrypted, share minimally, delete when done. CSV cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (so phone numbers in `+1...` form appear as `'+1...`; strip the apostrophe on import if needed). Export reads D1 only and works with Airtable off or paused. It stops at 10,000 rows and sets `X-Export-Truncated: true`; narrow the date range.
@@ -57,13 +58,21 @@ A row stays `processing` only while its lease lasts; after a crash the next run 
 
 1. Find the lead id from the list or detail endpoint.
 2. `curl -X DELETE -H "Authorization: Bearer $TOKEN" $BASE/api/admin/leads/<id>` (not run).
-3. 200 `{ok:true,deleted:true}`: Airtable record (if any) and all D1 rows are gone. A second call returns 404.
-4. 502 `UPSTREAM_FAILED` (any Airtable failure, including 404, 5xx and timeouts): nothing was deleted. The Airtable record is deleted FIRST and D1 only afterwards (covered by `tests/integration/erasure.test.ts`). Check Airtable config and quota (`/destinations`), then retry. Known gap: if the record was already removed by hand in Airtable, the 404 from Airtable also blocks erasure. Verify the base and table names first; if the record is truly gone there is no supported bypass yet (report to the integrator).
+3. 200 `{ok:true,deleted:true,airtable:...}`: all D1 rows are gone; a second call returns 404. `airtable: "deleted"` means the mirrored record was deleted (and `records_synced` was decremented), `"already_deleted"` that Airtable answered 404 (record already gone, e.g. removed by hand; treated as success), `"not_synced"` that the lead never reached Airtable. `"record_id_unknown"` or `"unknown"` (with `airtable_note`) mean the Worker cannot tell which Airtable record to delete (no record id stored, or the lead predates keeping `airtable_sync` rows past `LOG_RETENTION_DAYS`): find the record with that `lead_id` in Airtable and delete it by hand.
+   409 `INVALID_STATE`: an Airtable sync for this lead is running right now. Wait a few minutes and retry.
+4. 502 `UPSTREAM_FAILED` (an Airtable failure other than 404: 5xx, 401/403/422, 429, network, timeout): nothing was deleted. The Airtable record is deleted FIRST and D1 only afterwards (covered by `tests/integration/erasure.test.ts`). Check Airtable config and quota (`/destinations`), then retry. A 404 no longer blocks erasure: it is reported as `airtable: "already_deleted"`. Caveat (UNVERIFIED against live Airtable): a wrong `AIRTABLE_BASE_ID` or `AIRTABLE_TABLE` also answers 404, so if erasures unexpectedly report `already_deleted`, check the base and table names and look for the `lead_id` in Airtable.
 5. Backups and exports you already made are not touched. Delete them separately.
 
 ## 6. Retention
 
-`POST /api/admin/retention/run` with `{"dry_run":true}` returns counts per table without changing anything. A missing `dry_run` flag is treated as a dry run. `{"dry_run":false}` applies it. The daily cron (03:17 UTC) calls the same function with `dry_run:false`. Execution logs, funnel events and DELIVERED outbox rows older than `LOG_RETENTION_DAYS` (default 30) are pruned (the result has `logs`, `events`, `outbox` counts); dead, pending and cancelled outbox rows are never pruned, so a failing delivery is not lost to housekeeping; leads past `purge_after` (from `RETENTION_DAYS`, default 90) are purged by the repository. Periods are placeholders pending legal sign-off.
+`POST /api/admin/retention/run` with `{"dry_run":true}` returns counts per table without changing anything. A missing `dry_run` flag is treated as a dry run. `{"dry_run":false}` applies it. The daily cron (03:17 UTC) calls the same function with `dry_run:false`. Execution logs, funnel events and DELIVERED outbox rows older than `LOG_RETENTION_DAYS` (default 30) are pruned (the result has `logs`, `events`, `outbox` counts); dead, pending and cancelled outbox rows are never pruned, so a failing delivery is not lost to housekeeping; leads past `purge_after` (from `RETENTION_DAYS`, default 90) are anonymized (contact fields nulled; answers, consents and attribution deleted). Periods are placeholders pending legal sign-off.
+
+**Airtable mirror during retention** (only when `AIRTABLE_ENABLED=true` and base, table and token are set; otherwise retention behaves exactly as before and makes no Airtable call):
+- Before a lead is anonymized, its mirrored Airtable record (record id from the lead's `airtable_sync` outbox row, `external_ref`) is deleted with the same helper erasure uses. A 404 counts as already deleted. A 2xx decrements `records_synced` (never below 0). After anonymizing, the lead's `airtable_sync` outbox rows are removed, so a pending sync can never push an anonymized record.
+- Leads that were never mirrored (pending, dead or cancelled sync row without a record id, or no sync row) are anonymized without any call. A delivered sync row without a record id is anonymized too and logged with `error_code=airtable_record_id_unknown`: delete the Airtable record with that `lead_id` by hand.
+- If the delete fails (5xx, 401/403/422, network, timeout) the lead is left un-anonymized and retried on the next run; one `execution_logs` row (`kind=retention`, `action=retention_airtable_delete`, `outcome=error`, `error_code=airtable_delete_failed`, `http_status`, the lead id, no PII) is written and the run continues with the other leads. A lead whose sync is `processing` is skipped with `airtable_sync_in_progress`.
+- Budget: every delete is one Airtable API call, counted in `destination_state.calls_used` before it is made. Deletes stop for the run (remaining leads wait, still un-anonymized) when `calls_used` reaches `AIRTABLE_MONTHLY_CALL_BUDGET` (`error_code=airtable_budget`), the destination is paused for `rate_limit`, `monthly_quota` or `manual` (`airtable_paused`; a `record_cap` pause does not stop deletes, they free space), Airtable answers 429 (`airtable_rate_limited`), or 10 deletes were made this run (`airtable_run_limit`; the daily cron shares a 50-subrequest invocation with the outbox processor). The result and the summary log row carry `airtable.deleted` and `airtable.deferred`.
+- If expired leads keep showing up as `deferred`, check `/api/admin/destinations` and the `retention_airtable_delete` log rows. A dry run never calls Airtable.
 
 ## 7. Operator visibility
 

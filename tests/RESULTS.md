@@ -45,13 +45,17 @@ Worker has Airtable on (budget 6 calls/month), Meta on, webhook pointing at a de
 | F4 Airtable monthly-limit 429 | pass | pause `monthly_quota` with `paused_until` = first ms of next UTC month; 3 more runs make 0 calls; row stays pending; JSON export still returns the lead |
 | F5 budget | pass | 9 more leads processed against a budget of 6: mock saw exactly 6 requests in total, `calls_used` 6, pause `monthly_quota`, no dead rows, unsynced rows still pending |
 | F6 nothing lost | pass | every submitted lead is in D1, zero dead outbox rows |
-| F7 admin resume makes deferred rows claimable | FAIL | defect D-2 |
+| F7 admin resume makes deferred rows claimable | FAIL at the time (defect D-2, since FIXED; not re-run in Playwright) | defect D-2 |
 
 ## Defects (no source was changed)
 | Id | Owner | Sev | Repro | Expected | Actual |
 |---|---|---|---|---|---|
 | D-1 | lead/integrator (`backend/src/index.ts`) | P0 (blocks local dev and deploy) | `npm run dev -w backend` or `wrangler dev` | Worker starts | workerd refuses to start: `Incorrect type for map entry 'RETENTION_CRON': the provided value is not of type 'function or ExportedHandler'`. The entry module has `export const RETENTION_CRON`; a Worker module may only export handlers and classes. Fix: do not export the constant (move it to another module). Tests use a wrapper entry to get around it. |
 | D-2 | outbox (deferral in `processOutbox`) with admin (`resume`) | P2 | Failure suite F3/F7: 429 on a batch, `POST /api/admin/destinations/airtable_sync/resume`, `POST /api/admin/outbox/process` | Resume lets the next run claim the deferred rows | Deferral also moves each row's `next_attempt_at` to the pause end (60 s for rate limit, next month for monthly limit), so after resume `claimed` is 0 until then or until an admin replays the rows. Rows are not lost. Either document it in RUNBOOK or have resume make deferred rows due. |
+
+Status 2026-11-15: both FIXED.
+- D-1 FIXED: `backend/src/index.ts` no longer exports `RETENTION_CRON` (it is a module-local constant); the entry module exports only the default handler, so `wrangler dev` starts and the Worker deploys.
+- D-2 FIXED: `resume` (`backend/src/db/d1/state.ts` and the fake) now also sets `next_attempt_at = now` on the destination's deferred `pending` rows, so the next run claims them without a replay. Covered by the repository suite test "resume makes rows deferred by a pause due again (defect D-2)" (`backend/test/db/repository.suite.ts`, run against local D1 and the fake). The Playwright failure suite (F7) was not re-run.
 
 No other defects found in frontend, backend API or admin in the behaviours exercised.
 
@@ -71,7 +75,7 @@ Then `POST /api/admin/outbox/process` returned `claimed 1, delivered 1`. Rows re
 ## Exit criteria (TEST_STRATEGY section 5)
 1. TC-E automated and green except the in-app browser pass: met for the specs that exist. TC-L/O/P/A are the other packages' Vitest suites; I did not re-run them.
 2. Coverage thresholds: not measured.
-3. Zero open P0: D-1 is open until `backend/src/index.ts` is fixed. P1: none found. P2: D-2 needs an owner decision.
+3. Zero open P0: met (D-1 fixed). P1: none found. P2: D-2 fixed.
 4. Security checklist (SECURITY_PRIVACY section 7): not done by me; the privacy checks above are partial evidence.
 5. TASK_TRACKER evidence: lead's task.
 

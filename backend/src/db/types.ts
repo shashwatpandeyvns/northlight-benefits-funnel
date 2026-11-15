@@ -227,6 +227,15 @@ export interface Page<T> {
   next_cursor: string | null;
 }
 
+export interface ExpiredLeadCursor {
+  purge_after: number;
+  id: string;
+}
+
+export interface ExpiredLead extends ExpiredLeadCursor {
+  airtable: Array<Pick<OutboxRow, 'id' | 'status' | 'external_ref'>>;
+}
+
 export interface LeadReadRepository {
   getMetaView(leadId: string, opts: { includeIp: boolean }): Promise<MetaLeadView | null>;
   /** Missing leads (erased meanwhile) are simply absent from the result. */
@@ -235,11 +244,23 @@ export interface LeadReadRepository {
   listLeads(filter: LeadListFilter): Promise<Page<LeadRow>>;
   /** Hard delete with cascade. Returns false when the lead does not exist. */
   deleteLead(leadId: string): Promise<boolean>;
-  /** Retention: anonymize or delete leads past `purge_after`. `dryRun` only counts. */
-  purgeExpired(opts: { now: number; dryRun: boolean; limit: number }): Promise<{ leads: number }>;
+  /**
+   * Retention: anonymize leads past `purge_after`. `dryRun` only counts.
+   * With `leadIds`, only those leads are considered (still only if expired and not yet anonymized), and their
+   * `airtable_sync` outbox rows are deleted in the same batch: the mirrored record was removed by the caller, and a
+   * pending row must not later push an anonymized record to Airtable.
+   */
+  purgeExpired(opts: { now: number; dryRun: boolean; limit: number; leadIds?: readonly string[] }): Promise<{ leads: number }>;
+  /**
+   * Retention: expired, not yet anonymized leads in (purge_after, id) order after the keyset `after`, each with its
+   * airtable_sync outbox rows (status and record id), so the caller can delete the Airtable record first.
+   */
+  listExpired(opts: { now: number; limit: number; after?: ExpiredLeadCursor | null }): Promise<ExpiredLead[]>;
   /**
    * Prunes execution logs, funnel events and delivered outbox rows older than `olderThan`.
    * `outbox` counts delivered outbox rows (dead, pending and cancelled rows are never pruned).
+   * `airtable_sync` rows are never pruned: they hold the Airtable record id that erasure needs, and they
+   * go away with the lead (deleteLead).
    * Repositories that predate outbox pruning may omit it.
    */
   pruneLogsAndEvents(opts: { olderThan: number; dryRun: boolean }): Promise<{ logs: number; events: number; outbox?: number }>;
@@ -271,6 +292,9 @@ export interface OutboxListFilter {
 
 export type ReplayResult = 'replayed' | 'not_found' | 'invalid_state';
 
+/** The claim a run holds on a row: the `attempts` and `locked_until` values claimDue returned. */
+export type OutboxClaim = Pick<OutboxRow, 'attempts' | 'locked_until'>;
+
 export interface OutboxRepository {
   /**
    * Atomically moves due rows (status 'pending' with next_attempt_at <= now, or 'processing'
@@ -278,17 +302,24 @@ export interface OutboxRepository {
    * them oldest first. A row is returned to at most one concurrent caller.
    */
   claimDue(opts: ClaimOptions): Promise<OutboxRow[]>;
-  markDelivered(id: string, r: { now: number; statusCode: number | null; externalRef?: string | null }): Promise<void>;
+  /**
+   * The mark* writes are fenced on the claim: they apply only while the row is still 'processing' with the
+   * `attempts` and `locked_until` values returned by claimDue. A run whose lease expired and whose row was
+   * re-claimed (or already finished by another run) changes nothing. Returns true when the write applied.
+   */
+  markDelivered(id: string, r: { now: number; statusCode: number | null; externalRef?: string | null; claim: OutboxClaim }): Promise<boolean>;
   /** Back to 'pending' for a later attempt. The attempt consumed at claim time stays consumed. */
-  markRetry(id: string, r: { now: number; nextAttemptAt: number; statusCode: number | null; error: string | null }): Promise<void>;
-  markDead(id: string, r: { now: number; statusCode: number | null; error: string | null }): Promise<void>;
-  markCancelled(id: string, r: { now: number; reason: string }): Promise<void>;
+  markRetry(id: string, r: { now: number; nextAttemptAt: number; statusCode: number | null; error: string | null; claim: OutboxClaim }): Promise<boolean>;
+  markDead(id: string, r: { now: number; statusCode: number | null; error: string | null; claim: OutboxClaim }): Promise<boolean>;
+  markCancelled(id: string, r: { now: number; reason: string; claim: OutboxClaim }): Promise<boolean>;
   /**
    * Back to 'pending' at `nextAttemptAt` and GIVES BACK the attempt consumed at claim time
    * (attempts = max(attempts - 1, 0)). Used when a destination pause (Airtable quota or
    * rate limit) stops a batch: waiting for the quota must not burn retries.
+   * Fenced like the mark* writes: each row is deferred only while it is still 'processing' with the claimed
+   * `attempts` and `locked_until`. Returns how many rows were deferred.
    */
-  defer(ids: readonly string[], r: { now: number; nextAttemptAt: number }): Promise<void>;
+  defer(rows: ReadonlyArray<{ id: string } & OutboxClaim>, r: { now: number; nextAttemptAt: number }): Promise<number>;
   /** Allowed from 'dead', 'cancelled', 'pending'; with `force` also from 'delivered'. Resets attempts. */
   replay(id: string, opts: { now: number; force: boolean }): Promise<ReplayResult>;
   replayMany(filter: Omit<OutboxListFilter, 'cursor'>, now: number): Promise<number>;
@@ -311,7 +342,8 @@ export interface DestinationStateRepository {
   recordCallStarted(destination: OutboxDestination, now: number): Promise<DestinationStateRow>;
   recordCallResult(
     destination: OutboxDestination,
-    r: { now: number; got429: boolean; recordsCreated: number },
+    /** `recordsDeleted` (erasure or retention removed mirrored records) decrements records_synced, never below 0. */
+    r: { now: number; got429: boolean; recordsCreated: number; recordsDeleted?: number },
   ): Promise<DestinationStateRow>;
   pause(destination: OutboxDestination, p: { now: number; until: number | null; reason: DestinationPauseReason }): Promise<void>;
   /**

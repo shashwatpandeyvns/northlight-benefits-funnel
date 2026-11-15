@@ -2,6 +2,7 @@ import type {
   AirtableLeadView,
   AttributionRow,
   ConsentRow,
+  ExpiredLead,
   InsertLeadResult,
   LeadAnswerRow,
   LeadDetail,
@@ -213,12 +214,24 @@ export function createLeadReadRepository(db: D1Database): LeadReadRepository {
       return (last?.meta.changes ?? 0) > 0;
     },
 
-    async purgeExpired({ now, dryRun, limit }): Promise<{ leads: number }> {
-      const res = await db
-        .prepare('SELECT id FROM leads WHERE purge_after <= ? AND anonymized_at IS NULL ORDER BY purge_after, id LIMIT ?')
-        .bind(now, clampLimit(limit, 1000))
-        .all<{ id: string }>();
-      const ids = res.results.map((r) => r.id);
+    async purgeExpired({ now, dryRun, limit, leadIds }): Promise<{ leads: number }> {
+      let ids: string[];
+      if (leadIds === undefined) {
+        const res = await db
+          .prepare('SELECT id FROM leads WHERE purge_after <= ? AND anonymized_at IS NULL ORDER BY purge_after, id LIMIT ?')
+          .bind(now, clampLimit(limit, 1000))
+          .all<{ id: string }>();
+        ids = res.results.map((r) => r.id);
+      } else {
+        ids = [];
+        for (const part of chunk([...new Set(leadIds)].slice(0, clampLimit(limit, 1000)), MAX_IN_PARAMS - 1)) {
+          const res = await db
+            .prepare(`SELECT id FROM leads WHERE purge_after <= ? AND anonymized_at IS NULL AND id IN (${placeholders(part.length)})`)
+            .bind(now, ...part)
+            .all<{ id: string }>();
+          ids.push(...res.results.map((r) => r.id));
+        }
+      }
       if (dryRun || ids.length === 0) return { leads: ids.length };
       for (const part of chunk(ids, 30)) {
         const ph = placeholders(part.length);
@@ -226,6 +239,9 @@ export function createLeadReadRepository(db: D1Database): LeadReadRepository {
           db.prepare(`DELETE FROM lead_answers WHERE lead_id IN (${ph})`).bind(...part),
           db.prepare(`DELETE FROM consents WHERE lead_id IN (${ph})`).bind(...part),
           db.prepare(`DELETE FROM attribution WHERE lead_id IN (${ph})`).bind(...part),
+          ...(leadIds === undefined
+            ? []
+            : [db.prepare(`DELETE FROM outbox WHERE destination = 'airtable_sync' AND lead_id IN (${ph})`).bind(...part)]),
           db
             .prepare(
               `UPDATE leads SET first_name = NULL, last_name = NULL, email = NULL, phone_e164 = NULL,
@@ -238,12 +254,44 @@ export function createLeadReadRepository(db: D1Database): LeadReadRepository {
       return { leads: ids.length };
     },
 
+    async listExpired({ now, limit, after }): Promise<ExpiredLead[]> {
+      const res = after
+        ? await db
+            .prepare(
+              `SELECT id, purge_after FROM leads WHERE purge_after <= ? AND anonymized_at IS NULL
+                 AND (purge_after > ? OR (purge_after = ? AND id > ?))
+               ORDER BY purge_after, id LIMIT ?`,
+            )
+            .bind(now, after.purge_after, after.purge_after, after.id, clampLimit(limit, 1000))
+            .all<{ id: string; purge_after: number }>()
+        : await db
+            .prepare('SELECT id, purge_after FROM leads WHERE purge_after <= ? AND anonymized_at IS NULL ORDER BY purge_after, id LIMIT ?')
+            .bind(now, clampLimit(limit, 1000))
+            .all<{ id: string; purge_after: number }>();
+      const out: ExpiredLead[] = res.results.map((r) => ({ id: r.id, purge_after: r.purge_after, airtable: [] }));
+      const byId = new Map(out.map((l) => [l.id, l]));
+      for (const part of chunk(out.map((l) => l.id), MAX_IN_PARAMS)) {
+        const rows = await db
+          .prepare(
+            `SELECT id, lead_id, status, external_ref FROM outbox
+             WHERE destination = 'airtable_sync' AND lead_id IN (${placeholders(part.length)}) ORDER BY created_at, id`,
+          )
+          .bind(...part)
+          .all<{ id: string; lead_id: string; status: OutboxRow['status']; external_ref: string | null }>();
+        for (const r of rows.results) byId.get(r.lead_id)?.airtable.push({ id: r.id, status: r.status, external_ref: r.external_ref });
+      }
+      return out;
+    },
+
     async pruneLogsAndEvents({ olderThan, dryRun }): Promise<{ logs: number; events: number; outbox?: number }> {
+      // airtable_sync rows are never pruned here: they carry the Airtable record id (external_ref) that erasure
+      // needs for as long as the lead exists. They are removed with the lead by deleteLead.
+      const prunableOutbox = `status = 'delivered' AND destination <> 'airtable_sync' AND COALESCE(delivered_at, updated_at) < ?`;
       if (dryRun) {
         const [l, e, o] = await db.batch([
           db.prepare('SELECT COUNT(*) AS n FROM execution_logs WHERE created_at < ?').bind(olderThan),
           db.prepare('SELECT COUNT(*) AS n FROM funnel_events WHERE created_at < ?').bind(olderThan),
-          db.prepare(`SELECT COUNT(*) AS n FROM outbox WHERE status = 'delivered' AND COALESCE(delivered_at, updated_at) < ?`).bind(olderThan),
+          db.prepare(`SELECT COUNT(*) AS n FROM outbox WHERE ${prunableOutbox}`).bind(olderThan),
         ]);
         return {
           logs: (l as D1Result<{ n: number }>).results[0]?.n ?? 0,
@@ -254,7 +302,7 @@ export function createLeadReadRepository(db: D1Database): LeadReadRepository {
       const [l, e, o] = await db.batch([
         db.prepare('DELETE FROM execution_logs WHERE created_at < ?').bind(olderThan),
         db.prepare('DELETE FROM funnel_events WHERE created_at < ?').bind(olderThan),
-        db.prepare(`DELETE FROM outbox WHERE status = 'delivered' AND COALESCE(delivered_at, updated_at) < ?`).bind(olderThan),
+        db.prepare(`DELETE FROM outbox WHERE ${prunableOutbox}`).bind(olderThan),
       ]);
       return { logs: l?.meta.changes ?? 0, events: e?.meta.changes ?? 0, outbox: o?.meta.changes ?? 0 };
     },

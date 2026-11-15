@@ -1,6 +1,6 @@
 import { EMAIL_STEP, QUESTIONS, normalizeEmail } from '@funnel/shared';
 import type { QuestionId } from '@funnel/shared';
-import { walkAnswers } from './flow';
+import { pathForTarget, walkAnswers } from './flow';
 import type { AppState } from './store';
 
 export type Route =
@@ -49,7 +49,9 @@ export function guardRedirect(route: Route, s: AppState): string | null {
     case 'contact': {
       if (s.startAnswer === null) return '/';
       if (walkAnswers(s.answers).next !== EMAIL_STEP) return '/';
-      return normalizeEmail(s.email).ok ? null : '/';
+      // Answers are complete but the email (memory only, D-027) is gone, e.g. after a refresh:
+      // send the visitor back to the email step so the answers are kept.
+      return normalizeEmail(s.email).ok ? null : pathForTarget(EMAIL_STEP);
     }
   }
 }

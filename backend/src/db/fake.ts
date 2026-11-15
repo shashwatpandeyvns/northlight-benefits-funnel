@@ -15,6 +15,7 @@ import type {
   MetaLeadView,
   NewExecutionLog,
   NewFunnelEvent,
+  OutboxClaim,
   OutboxListFilter,
   OutboxRow,
   Page,
@@ -78,6 +79,13 @@ export function createFakeRepositories(): FakeRepositories {
   const findByDedupe = (funnel: string, key: string): LeadRow | undefined =>
     [...state.leads.values()].find((l) => l.funnel_id === funnel && l.dedupe_key === key);
 
+  /** Same claim fence as the D1 repository: still processing under the caller's attempts and lease. */
+  function fenced(id: string, claim: OutboxClaim): OutboxRow | undefined {
+    const row = state.outbox.get(id);
+    if (!row || row.status !== 'processing' || row.attempts !== claim.attempts || row.locked_until !== claim.locked_until) return undefined;
+    return row;
+  }
+
   function ensureDest(destination: OutboxDestination, now: number): DestinationStateRow {
     const period = utcPeriod(now);
     let row = state.destinationState.get(destination);
@@ -95,6 +103,12 @@ export function createFakeRepositories(): FakeRepositories {
         row.paused_until = null;
         row.pause_reason = null;
       }
+      row.updated_at = now;
+    }
+    if (row.paused_until !== null && row.paused_until <= now) {
+      // A timed pause (rate_limit, or a manual pause with an end) that has elapsed is over.
+      row.paused_until = null;
+      row.pause_reason = null;
       row.updated_at = now;
     }
     return row;
@@ -266,9 +280,10 @@ export function createFakeRepositories(): FakeRepositories {
         return true;
       },
 
-      async purgeExpired({ now, dryRun, limit }) {
+      async purgeExpired({ now, dryRun, limit, leadIds }) {
+        const only = leadIds === undefined ? null : new Set(leadIds);
         const due = [...state.leads.values()]
-          .filter((l) => l.purge_after <= now && l.anonymized_at === null)
+          .filter((l) => l.purge_after <= now && l.anonymized_at === null && (only === null || only.has(l.id)))
           .sort((a, b) => a.purge_after - b.purge_after || (a.id < b.id ? -1 : 1))
           .slice(0, clamp(limit, 1000));
         if (dryRun) return { leads: due.length };
@@ -276,6 +291,9 @@ export function createFakeRepositories(): FakeRepositories {
         state.answers = state.answers.filter((a) => !ids.has(a.lead_id));
         state.consents = state.consents.filter((c) => !ids.has(c.lead_id));
         for (const id of ids) state.attribution.delete(id);
+        if (only !== null) {
+          for (const [id, o] of state.outbox) if (o.destination === 'airtable_sync' && ids.has(o.lead_id)) state.outbox.delete(id);
+        }
         for (const l of due) {
           l.first_name = null;
           l.last_name = null;
@@ -289,10 +307,29 @@ export function createFakeRepositories(): FakeRepositories {
         return { leads: due.length };
       },
 
+      async listExpired({ now, limit, after }) {
+        const outbox = [...state.outbox.values()].sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1));
+        return [...state.leads.values()]
+          .filter((l) => l.purge_after <= now && l.anonymized_at === null)
+          .filter((l) => !after || l.purge_after > after.purge_after || (l.purge_after === after.purge_after && l.id > after.id))
+          .sort((a, b) => a.purge_after - b.purge_after || (a.id < b.id ? -1 : 1))
+          .slice(0, clamp(limit, 1000))
+          .map((l) => ({
+            id: l.id,
+            purge_after: l.purge_after,
+            airtable: outbox
+              .filter((o) => o.lead_id === l.id && o.destination === 'airtable_sync')
+              .map((o) => ({ id: o.id, status: o.status, external_ref: o.external_ref })),
+          }));
+      },
+
       async pruneLogsAndEvents({ olderThan, dryRun }) {
         const logs = state.logs.filter((l) => l.created_at < olderThan);
         const events = state.events.filter((e) => e.created_at < olderThan);
-        const old = [...state.outbox.values()].filter((o) => o.status === 'delivered' && (o.delivered_at ?? o.updated_at) < olderThan);
+        // airtable_sync rows are kept while the lead exists: erasure needs their external_ref.
+        const old = [...state.outbox.values()].filter(
+          (o) => o.status === 'delivered' && o.destination !== 'airtable_sync' && (o.delivered_at ?? o.updated_at) < olderThan,
+        );
         if (!dryRun) {
           state.logs = state.logs.filter((l) => l.created_at >= olderThan);
           state.events = state.events.filter((e) => e.created_at >= olderThan);
@@ -325,8 +362,8 @@ export function createFakeRepositories(): FakeRepositories {
       },
 
       async markDelivered(id, r) {
-        const row = state.outbox.get(id);
-        if (!row) return;
+        const row = fenced(id, r.claim);
+        if (!row) return false;
         row.status = 'delivered';
         row.delivered_at = r.now;
         row.locked_until = null;
@@ -334,48 +371,55 @@ export function createFakeRepositories(): FakeRepositories {
         row.last_error = null;
         row.external_ref = r.externalRef ?? row.external_ref;
         row.updated_at = r.now;
+        return true;
       },
 
       async markRetry(id, r) {
-        const row = state.outbox.get(id);
-        if (!row) return;
+        const row = fenced(id, r.claim);
+        if (!row) return false;
         row.status = 'pending';
         row.next_attempt_at = r.nextAttemptAt;
         row.locked_until = null;
         row.last_status_code = r.statusCode;
         row.last_error = r.error === null ? null : r.error.slice(0, 500);
         row.updated_at = r.now;
+        return true;
       },
 
       async markDead(id, r) {
-        const row = state.outbox.get(id);
-        if (!row) return;
+        const row = fenced(id, r.claim);
+        if (!row) return false;
         row.status = 'dead';
         row.locked_until = null;
         row.last_status_code = r.statusCode;
         row.last_error = r.error === null ? null : r.error.slice(0, 500);
         row.updated_at = r.now;
+        return true;
       },
 
       async markCancelled(id, r) {
-        const row = state.outbox.get(id);
-        if (!row) return;
+        const row = fenced(id, r.claim);
+        if (!row) return false;
         row.status = 'cancelled';
         row.locked_until = null;
         row.last_error = r.reason.slice(0, 500);
         row.updated_at = r.now;
+        return true;
       },
 
-      async defer(ids, r) {
-        for (const id of ids) {
-          const row = state.outbox.get(id);
-          if (!row || row.status !== 'processing') continue;
+      async defer(rows, r) {
+        let applied = 0;
+        for (const claim of rows) {
+          const row = fenced(claim.id, claim);
+          if (!row) continue;
           row.status = 'pending';
           row.next_attempt_at = r.nextAttemptAt;
           row.locked_until = null;
           row.attempts = Math.max(row.attempts - 1, 0);
           row.updated_at = r.now;
+          applied++;
         }
+        return applied;
       },
 
       async replay(id, opts) {
@@ -450,7 +494,10 @@ export function createFakeRepositories(): FakeRepositories {
       async recordCallResult(destination, r) {
         const row = ensureDest(destination, r.now);
         row.consecutive_429 = r.got429 ? row.consecutive_429 + 1 : 0;
-        row.records_synced += Math.max(0, Math.floor(r.recordsCreated));
+        row.records_synced = Math.max(
+          0,
+          row.records_synced + Math.max(0, Math.floor(r.recordsCreated)) - Math.max(0, Math.floor(r.recordsDeleted ?? 0)),
+        );
         row.updated_at = r.now;
         return { ...row };
       },

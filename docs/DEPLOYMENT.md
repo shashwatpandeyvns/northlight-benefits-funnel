@@ -21,8 +21,11 @@ Status 2026-11-14. Everything below was done on the user's own Cloudflare Free a
 ## Live checks run
 Health 200; `/qualification-v30` 200; `/api/admin/leads` 401 without token and 200 with it; one real Chromium (desktop) run through the funnel with synthetic data stored two leads; both erased through the admin API; list empty afterwards.
 
-## Not verified on the live site
-Mobile and in-app browsers, cron execution, Airtable and Meta paths (both off), rate limiting under load, email/phone deliverability.
+## Status update 2026-11-15
+Airtable sync: verified live (reported by the owner; record the date, the lead used and the Airtable record id here). The secrets line above reflects 2026-11-14, before Airtable was enabled. Meta Pixel and CAPI: implemented, tested against a local mock only, NOT verified live (pending a Meta token); `META_ENABLED=false`.
 
-## To enable Airtable later
+## Not verified on the live site
+Mobile and in-app browsers, Meta (off, pending token), Airtable 429 and monthly-limit handling, rate limiting under load, email/phone deliverability.
+
+## Enabling Airtable
 See docs/AIRTABLE_SETUP.md. Set `AIRTABLE_ENABLED`, `AIRTABLE_BASE_ID`, `AIRTABLE_TABLE` in `wrangler.toml` vars, `wrangler secret put AIRTABLE_TOKEN`, redeploy, then run one live test and record the result here.

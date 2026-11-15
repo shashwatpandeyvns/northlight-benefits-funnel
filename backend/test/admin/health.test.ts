@@ -53,6 +53,19 @@ describe('GET /api/admin/health', () => {
     expect(text).not.toContain('@');
   });
 
+  it('a rate_limit pause that has elapsed is not reported as paused; an active one is', async () => {
+    const { call, store } = setup();
+    const state = (paused_until: number) => ({
+      destination: 'airtable_sync' as const, period: '2026-11', calls_used: 1, records_synced: 0,
+      consecutive_429: 1, paused_until, pause_reason: 'rate_limit' as const, last_call_at: null, updated_at: T0,
+    });
+    store.state.set('airtable_sync', state(T0 - 1));
+    const at = (j: { destinations: Array<{ destination: string }> }) => j.destinations.find((d) => d.destination === 'airtable_sync');
+    expect(at(await (await call('/health')).json())).toEqual({ destination: 'airtable_sync', paused: false, paused_until: null, pause_reason: null });
+    store.state.set('airtable_sync', state(T0 + 30_000));
+    expect(at(await (await call('/health')).json())).toMatchObject({ paused: true, pause_reason: 'rate_limit', paused_until: new Date(T0 + 30_000).toISOString() });
+  });
+
   it('reports no cron run yet and alerts off on an empty system', async () => {
     const { call } = setup();
     const j = (await (await call('/health')).json()) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
