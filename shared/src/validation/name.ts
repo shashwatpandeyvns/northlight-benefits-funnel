@@ -14,7 +14,7 @@ export const NAME_MAX_LENGTH = 80;
  * Hardening beyond the reference: names are letters (any script), spaces, hyphens, apostrophes and periods.
  * Rejects markup, SQL text, digits and leading =, +, @ (spreadsheet formula injection) before storage and sync.
  */
-const NAME_PATTERN = /^[\p{L}\p{M}][\p{L}\p{M} '’.\-]*$/u;
+const NAME_PATTERN = /^[\p{L}\p{M}][\p{L}\p{M} '’.-]*$/u;
 
 export type NameResult =
   | { readonly ok: true; readonly name: string }
