@@ -95,8 +95,10 @@ describe('webhook', () => {
 
 describe('scheduled handler (real, via --test-scheduled)', () => {
   it('outbox cron expression processes pending Airtable rows and records a cron_run', async () => {
-    const { lead } = await w.submitLead();
-    expect(count('outbox', `lead_id = '${lead!.id}' AND destination = 'airtable_sync' AND status = 'pending'`)).toBe(1);
+    await at.config({ mode: 'server_error', times: 1 });
+    const { lead } = await w.submitLead(); // post-submit Airtable attempt fails, so the cron has work to do
+    await waitUntil(() => count('outbox', `lead_id = '${lead!.id}' AND destination = 'airtable_sync' AND status = 'pending' AND attempts = 1`) === 1);
+    w.sql("UPDATE outbox SET next_attempt_at = 0 WHERE lead_id = ? AND destination = 'airtable_sync'", lead!.id);
     const res = await w.scheduled(CRON_OUTBOX);
     expect(res.status).toBe(200);
     await waitUntil(() => count('outbox', `lead_id = '${lead!.id}' AND destination = 'airtable_sync' AND status = 'delivered'`) === 1);

@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- rows and JSON from the Worker are untyped */
 /** Airtable 5xx retry with backoff, and record-cap pause then operator resume, against the local Airtable mock. */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { reportFailureLogsOnFail, startWorker } from './support/harness';
+import { reportFailureLogsOnFail, startWorker, waitUntil } from './support/harness';
 import type { Worker } from './support/harness';
 import { airtableVars, startAirtable } from './support/mocks';
 import type { AirtableControl } from './support/mocks';
@@ -31,10 +31,10 @@ const row = (leadId: string): any =>
 
 describe('Airtable 5xx', () => {
   it('retries with backoff: row stays pending with a future next_attempt_at, then delivers when Airtable recovers', async () => {
-    const { lead } = await w.submitLead();
     await at.config({ mode: 'server_error', times: 2 });
     const before = Date.now();
-    await w.admin('/outbox/process', { method: 'POST', body: {} });
+    const { lead } = await w.submitLead(); // the post-submit run is attempt 1 and fails
+    await waitUntil(() => row(lead!.id)?.status === 'pending' && row(lead!.id)?.attempts === 1);
     const r1 = row(lead!.id);
     expect(r1.status).toBe('pending');
     expect(r1.attempts).toBe(1);

@@ -155,7 +155,8 @@ async function run(ctx: Ctx): Promise<void> {
   const started = ctx.now();
   const requested = options.destinations ?? OUTBOX_DESTINATIONS;
   const inline = options.trigger === 'inline';
-  const wantAirtable = !inline && requested.includes('airtable_sync');
+  // Inline runs (right after a submit) also send that one lead to Airtable so it shows up within seconds (D-032).
+  const wantAirtable = requested.includes('airtable_sync');
   const others = requested.filter((d) => d !== 'airtable_sync');
   const batch = options.limit ?? intVar(ctx.env.OUTBOX_BATCH_SIZE, DEFAULT_BATCH);
 
@@ -375,7 +376,13 @@ async function runAirtable(ctx: Ctx, batchLimit: number): Promise<void> {
 
   const limit = Math.min(AIRTABLE_BATCH_MAX, batchLimit, Math.max(0, maxRecords - state.records_synced));
   if (limit <= 0) return;
-  const rows = await repos.outbox.claimDue({ now, limit, leaseMs: LEASE_MS, destinations: [dest] });
+  const rows = await repos.outbox.claimDue({
+    now,
+    limit,
+    leaseMs: LEASE_MS,
+    destinations: [dest],
+    ...(ctx.options.leadId ? { leadId: ctx.options.leadId } : {}),
+  });
   result.claimed += rows.length;
   if (rows.length === 0) return;
 

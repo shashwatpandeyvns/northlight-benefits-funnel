@@ -186,16 +186,15 @@ describe('processOutbox', () => {
     expect(w.outbox.get('ob4')!.status).toBe('pending');
   });
 
-  it('inline runs handle one lead and never claim airtable_sync', async () => {
+  it('inline runs handle one lead, including its airtable_sync row', async () => {
     const w = setup('webhook', 2);
     w.addOutbox({ id: 'obA', lead_id: 'lead1', destination: 'airtable_sync' });
     const { fn, calls } = mockFetch([() => json(200)]);
     const env = webhookEnv({ AIRTABLE_ENABLED: 'true', AIRTABLE_BASE_ID: 'b', AIRTABLE_TABLE: 't', AIRTABLE_TOKEN: 'x' });
     const r = await processOutbox(env, { trigger: 'inline', leadId: 'lead1' }, deps(w, fn));
-    expect(r.claimed).toBe(1);
-    expect(calls).toHaveLength(1);
-    expect(w.outbox.get('obA')!.status).toBe('pending');
-    expect(w.outbox.get('obA')!.attempts).toBe(0);
+    expect(r.claimed).toBe(2);
+    expect(calls).toHaveLength(2);
+    expect(w.outbox.get('obA')!.status).toBe('delivered');
     expect(w.outbox.get('ob2')!.status).toBe('pending');
   });
 

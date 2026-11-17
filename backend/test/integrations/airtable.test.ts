@@ -22,8 +22,8 @@ function seed(n: number): FakeWorld {
   }
   return w;
 }
-const go = (w: FakeWorld, f: typeof fetch, env = airtableEnv(), opts: { trigger?: 'cron' | 'manual' | 'inline' } = {}) =>
-  processOutbox(env, { trigger: opts.trigger ?? 'cron' }, { repos: w.repos, fetch: f, now: () => w.clock.now, random: () => 0.5 });
+const go = (w: FakeWorld, f: typeof fetch, env = airtableEnv(), opts: { trigger?: 'cron' | 'manual' | 'inline'; leadId?: string } = {}) =>
+  processOutbox(env, { trigger: opts.trigger ?? 'cron', ...(opts.leadId ? { leadId: opts.leadId } : {}) }, { repos: w.repos, fetch: f, now: () => w.clock.now, random: () => 0.5 });
 const st = (w: FakeWorld) => w.state.get('airtable_sync')!;
 const pausedLogs = (w: FakeWorld) => w.logs.filter((l) => l.outcome === 'paused');
 const attemptsOf = (w: FakeWorld) => [...w.outbox.values()].map((r) => r.attempts);
@@ -73,15 +73,14 @@ describe('Airtable batching', () => {
     expect(calls[0]!.body).not.toContain('SECRET-ANSWER');
   });
 
-  it('inline runs never claim airtable_sync; manual runs may', async () => {
+  it('inline runs send only their own lead to Airtable', async () => {
     const w = seed(2);
     const { fn, calls } = mockFetch([airtableOk]);
-    const r = await go(w, fn, airtableEnv(), { trigger: 'inline' });
-    expect(r.claimed).toBe(0);
-    expect(calls).toHaveLength(0);
-    expect(attemptsOf(w)).toEqual([0, 0]);
-    await go(w, fn, airtableEnv(), { trigger: 'manual' });
+    const r = await go(w, fn, airtableEnv(), { trigger: 'inline', leadId: 'lead01' });
+    expect(r.claimed).toBe(1);
     expect(calls).toHaveLength(1);
+    expect(JSON.parse(calls[0]!.body).records).toHaveLength(1);
+    expect(attemptsOf(w)).toEqual([1, 0]);
   });
 
   it('erased lead rows are cancelled and not sent', async () => {

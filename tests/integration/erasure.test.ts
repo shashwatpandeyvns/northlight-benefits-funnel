@@ -3,7 +3,7 @@
  * An Airtable 5xx blocks the erasure with 502 and leaves the lead in place; a 404 (record already gone) counts as success.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { startWorker } from './support/harness';
+import { startWorker, waitUntil } from './support/harness';
 import type { Worker } from './support/harness';
 import { AT_BASE, AT_TABLE, airtableVars, startAirtable } from './support/mocks';
 import type { AirtableControl } from './support/mocks';
@@ -84,7 +84,9 @@ describe('erasure with Airtable', () => {
   });
 
   it('a lead that never reached Airtable is erased locally without calling Airtable', async () => {
-    const { lead } = await w.submitLead(); // not processed: outbox row still pending
+    await at.config({ mode: 'server_error', times: 1 });
+    const { lead } = await w.submitLead(); // the post-submit Airtable attempt fails: row stays pending, no record
+    await waitUntil(() => w.sql<{ status: string; attempts: number }>("SELECT status, attempts FROM outbox WHERE lead_id = ? AND destination = 'airtable_sync'", lead!.id)[0]?.status === 'pending' && w.sql<{ attempts: number }>("SELECT attempts FROM outbox WHERE lead_id = ? AND destination = 'airtable_sync'", lead!.id)[0]!.attempts === 1);
     const res = await w.admin(`/leads/${lead!.id}`, { method: 'DELETE' });
     expect(res.status).toBe(200);
     expect(res.json.airtable).toBe('not_synced');
